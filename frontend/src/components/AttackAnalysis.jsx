@@ -78,34 +78,27 @@ export default function AttackAnalysis() {
         page: "1",
         page_size: "500",
         data_source: dataSource,
+        classification: "Attack",
+        attack_family: family,
+        protocol,
+        search,
       });
       if (selectedAnalysisId && dataSource !== "Live Monitoring") {
         parameters.set("analysis_id", selectedAnalysisId);
       }
+      if (startTime) parameters.set("start_time", startTime);
+      if (endTime) parameters.set("end_time", endTime);
       const response = await fetch(`${API_BASE}/api/detections?${parameters}`);
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.detail || data.message || `HTTP ${response.status}`);
       setDetections(Array.isArray(data.detections) ? data.detections : []);
-      setCounts({ count: data.count ?? 0, live_count: data.live_count ?? 0, historical_count: data.historical_count ?? 0 });
-      if (selectedAnalysisId && dataSource !== "Live Monitoring") {
-        const aggregateParams = new URLSearchParams({
-          attack_family: family,
-          protocol,
-          search,
-          start_time: startTime,
-          end_time: endTime,
-        });
-        const aggregateResponse = await fetch(
-          `${API_BASE}/api/csv/analyses/${encodeURIComponent(selectedAnalysisId)}/aggregates?${aggregateParams}`
-        );
-        const aggregateData = await aggregateResponse.json().catch(() => ({}));
-        if (!aggregateResponse.ok) {
-          throw new Error(aggregateData.detail || `HTTP ${aggregateResponse.status}`);
-        }
-        setAnalysisAggregates(aggregateData);
-      } else {
-        setAnalysisAggregates(null);
-      }
+      setCounts({
+        count: data.count ?? 0,
+        live_count: data.live_count ?? 0,
+        historical_count: data.historical_count ?? 0,
+        attack_count: data.attack_count ?? 0,
+        normal_count: data.normal_count ?? 0,
+      });
       setError("");
     } catch (requestError) {
       setError(requestError.message || "Unable to load attack analytics.");
@@ -116,11 +109,50 @@ export default function AttackAnalysis() {
 
   useEffect(() => {
     loadDetections();
+    if (dataSource === "CSV Analysis") return undefined;
     const timer = setInterval(loadDetections, 5000);
     return () => clearInterval(timer);
   }, [
     dataSource,
     selectedAnalysisId,
+    family,
+    protocol,
+    search,
+    startTime,
+    endTime,
+  ]);
+
+  useEffect(() => {
+    if (!selectedAnalysisId || dataSource === "Live Monitoring") {
+      setAnalysisAggregates(null);
+      return undefined;
+    }
+
+    let active = true;
+    const aggregateParams = new URLSearchParams({
+      attack_family: family,
+      protocol,
+      search,
+      start_time: startTime,
+      end_time: endTime,
+    });
+    fetch(
+      `${API_BASE}/api/csv/analyses/${encodeURIComponent(selectedAnalysisId)}/aggregates?${aggregateParams}`
+    )
+      .then(async response => {
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.detail || `HTTP ${response.status}`);
+        return data;
+      })
+      .then(data => { if (active) setAnalysisAggregates(data); })
+      .catch(requestError => {
+        if (active) setError(requestError.message || "Unable to load attack aggregates.");
+      });
+
+    return () => { active = false; };
+  }, [
+    selectedAnalysisId,
+    dataSource,
     family,
     protocol,
     search,
@@ -174,24 +206,58 @@ export default function AttackAnalysis() {
     && dataSource !== "Live Monitoring"
     && source !== "Live Capture"
   );
+  const useSessionSummary = Boolean(
+    selectedAnalysis
+    && dataSource !== "Live Monitoring"
+    && source === "All"
+    && family === "All"
+    && protocol === "All"
+    && !search
+    && !startTime
+    && !endTime
+  );
   const liveFiltered = filtered.filter(item => item.source === "Live Capture");
   const liveAttacks = liveFiltered.filter(item => item.classification === "Attack").length;
   const liveNormals = liveFiltered.filter(item => item.classification === "Normal").length;
-  const totalAttackCount = (useSessionAggregates ? analysisAggregates.attack_count : 0)
-    + (dataSource === "Combined" && source === "All" ? liveAttacks : 0);
-  const normalCount = (useSessionAggregates ? analysisAggregates.normal_count : 0)
-    + (useSessionAggregates
+  const totalAttackCount = (
+    useSessionAggregates
+      ? analysisAggregates.attack_count
+      : useSessionSummary
+        ? selectedAnalysis.attack_count
+        : attacks.filter(item => item.source === "Historical CSV").length
+  ) + (dataSource === "Combined" && source === "All" ? liveAttacks : 0);
+  const normalCount = (
+    useSessionAggregates
+      ? analysisAggregates.normal_count
+      : useSessionSummary
+        ? selectedAnalysis.normal_count
+      : counts.normal_count
+  )
+    + (useSessionAggregates || useSessionSummary
       ? (dataSource === "Combined" && source === "All" ? liveNormals : 0)
       : filtered.filter(item => item.classification === "Normal").length);
-  const totalFiltered = (useSessionAggregates ? analysisAggregates.total_records : 0)
-    + (useSessionAggregates
+  const totalFiltered = (
+    useSessionAggregates
+      ? analysisAggregates.total_records
+      : useSessionSummary
+        ? selectedAnalysis.total_records
+      : counts.historical_count
+  )
+    + (useSessionAggregates || useSessionSummary
       ? (dataSource === "Combined" && source === "All" ? liveFiltered.length : 0)
       : filtered.length);
   const attackPercentage = totalFiltered
     ? (totalAttackCount / totalFiltered * 100).toFixed(1)
     : "0.0";
   const familyDistribution = useMemo(() => {
-    if (!useSessionAggregates) return countsBy(attacks, "attack_family");
+    if (!useSessionAggregates) {
+      if (useSessionSummary) {
+        return Object.entries(selectedAnalysis.attack_family_distribution || {})
+          .map(([name, count]) => ({ name, count }))
+          .sort((left, right) => right.count - left.count);
+      }
+      return countsBy(attacks, "attack_family");
+    }
     const groups = new Map(
       analysisAggregates.families.map(item => [item.name, item.count])
     );
@@ -202,7 +268,7 @@ export default function AttackAnalysis() {
     return [...groups.entries()]
       .map(([name, count]) => ({ name, count }))
       .sort((left, right) => right.count - left.count);
-  }, [analysisAggregates, attacks, dataSource, liveFiltered, source, useSessionAggregates]);
+  }, [analysisAggregates, attacks, dataSource, liveFiltered, selectedAnalysis, source, useSessionAggregates, useSessionSummary]);
   const protocolDistribution = useSessionAggregates
     ? analysisAggregates.protocols
     : countsBy(attacks, "protocol");
@@ -243,7 +309,9 @@ export default function AttackAnalysis() {
     : liveAttacks;
   const historicalAttackCount = useSessionAggregates
     ? analysisAggregates.attack_count
-    : attacks.filter(item => item.source === "Historical CSV").length;
+    : useSessionSummary
+      ? selectedAnalysis.attack_count
+      : attacks.filter(item => item.source === "Historical CSV").length;
   const uniqueSourceIps = useSessionAggregates
     ? analysisAggregates.unique_attack_source_ips
     : new Set(attacks.map(item => item.source_ip).filter(Boolean)).size;
@@ -299,7 +367,7 @@ export default function AttackAnalysis() {
       <div className="attack-chart-grid">
         <section className="panel attack-chart"><div className="panel-head"><div><ShieldAlert /><b>Attack family distribution</b></div><span className="live"><i /> Attack records</span></div><div className="attack-chart-body">{familyDistribution.length ? <ResponsiveContainer width="100%" height="100%"><BarChart data={familyDistribution} layout="vertical" margin={{ left: 18, right: 18 }}><CartesianGrid stroke="#123653" strokeDasharray="3 3"/><XAxis type="number" allowDecimals={false} stroke="#6f91b1"/><YAxis type="category" dataKey="name" width={95} stroke="#9bb7d2"/><Tooltip contentStyle={{ background:"#041528", border:"1px solid #15527e" }}/><Bar dataKey="count" fill="#ef4444" radius={[0,4,4,0]}/></BarChart></ResponsiveContainer> : <div className="attack-empty">No attack family data for these filters.</div>}</div></section>
 
-        <section className="panel attack-chart"><div className="panel-head"><div><ShieldCheck /><b>Attack versus normal</b></div></div><div className="attack-chart-body">{filtered.length ? <ResponsiveContainer width="100%" height="100%"><PieChart><Pie data={[{ name:"Attack", value:attacks.length },{ name:"Normal", value:normalCount }]} dataKey="value" nameKey="name" innerRadius="58%" outerRadius="82%" paddingAngle={2}>{["#ef4444","#14b8a6"].map(color => <Cell key={color} fill={color}/>)}</Pie><Tooltip contentStyle={{ background:"#041528", border:"1px solid #15527e" }}/><Legend /></PieChart></ResponsiveContainer> : <div className="attack-empty">No detection records for these filters.</div>}</div></section>
+        <section className="panel attack-chart"><div className="panel-head"><div><ShieldCheck /><b>Attack versus normal</b></div></div><div className="attack-chart-body">{filtered.length ? <ResponsiveContainer width="100%" height="100%"><PieChart><Pie data={[{ name:"Attack", value:totalAttackCount },{ name:"Normal", value:normalCount }]} dataKey="value" nameKey="name" innerRadius="58%" outerRadius="82%" paddingAngle={2}>{["#ef4444","#14b8a6"].map(color => <Cell key={color} fill={color}/>)}</Pie><Tooltip contentStyle={{ background:"#041528", border:"1px solid #15527e" }}/><Legend /></PieChart></ResponsiveContainer> : <div className="attack-empty">No detection records for these filters.</div>}</div></section>
 
         <section className="panel attack-chart"><div className="panel-head"><div><Crosshair /><b>Protocol distribution among attacks</b></div></div><div className="attack-chart-body">{protocolDistribution.length ? <ResponsiveContainer width="100%" height="100%"><BarChart data={protocolDistribution}><CartesianGrid stroke="#123653" strokeDasharray="3 3"/><XAxis dataKey="name" stroke="#9bb7d2"/><YAxis allowDecimals={false} stroke="#6f91b1"/><Tooltip contentStyle={{ background:"#041528", border:"1px solid #15527e" }}/><Bar dataKey="count" fill="#2499ff" radius={[4,4,0,0]}/></BarChart></ResponsiveContainer> : <div className="attack-empty">No attack protocol data for these filters.</div>}</div></section>
 

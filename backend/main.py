@@ -659,6 +659,9 @@ def _run_csv_analysis(
     attack_count = 0
     normal_count = 0
     family_counts = Counter()
+    anomaly_status_counts = Counter()
+    anomaly_score_total = 0.0
+    anomaly_score_count = 0
     sample_predictions = []
     detections = []
     engineering_total = None
@@ -717,6 +720,8 @@ def _run_csv_analysis(
         nonlocal total_predictions
         nonlocal attack_count
         nonlocal normal_count
+        nonlocal anomaly_score_total
+        nonlocal anomaly_score_count
 
         model_features, invalid_batch_rows = _prepare_csv_model_features(
             features,
@@ -745,6 +750,12 @@ def _run_csv_analysis(
         batch_detections = []
 
         for position, result in enumerate(results):
+            anomaly = anomaly_records[position]
+            anomaly_status_counts[anomaly.get("anomaly_status")] += 1
+            anomaly_score = anomaly.get("anomaly_score_normalized")
+            if anomaly_score is not None:
+                anomaly_score_total += float(anomaly_score)
+                anomaly_score_count += 1
             total_predictions += 1
             if result["classification"] == "Attack":
                 attack_count += 1
@@ -795,7 +806,7 @@ def _run_csv_analysis(
                 "family_confidence": result["family_confidence"],
                 "filename": filename,
                 "row": source_row,
-                **anomaly_records[position],
+                **anomaly,
             }
             if detection_sink is not None:
                 batch_detections.append(detection)
@@ -914,6 +925,28 @@ def _run_csv_analysis(
             "more missing model feature values; the trained imputers handled them."
         )
 
+    anomalous_count = anomaly_status_counts["Anomalous"]
+    anomaly_summary = {
+        "total_records": total_predictions,
+        "anomalous_count": anomalous_count,
+        "normal_count": anomaly_status_counts["Normal"],
+        "unscored_count": max(
+            0,
+            total_predictions
+            - anomaly_status_counts["Anomalous"]
+            - anomaly_status_counts["Normal"],
+        ),
+        "anomaly_percentage": round(
+            anomalous_count / total_predictions * 100,
+            2,
+        ),
+        "average_score": (
+            round(anomaly_score_total / anomaly_score_count, 6)
+            if anomaly_score_count
+            else None
+        ),
+    }
+
     result = {
         "status": "success",
         "filename": filename,
@@ -939,6 +972,7 @@ def _run_csv_analysis(
         "normal_count": normal_count,
         "attack_percentage": round(attack_count / total_predictions * 100, 2),
         "normal_percentage": round(normal_count / total_predictions * 100, 2),
+        "anomaly_summary": anomaly_summary,
         "attack_family_distribution": dict(family_counts),
         "sample_predictions": sample_predictions,
         "threshold": THRESHOLD,
@@ -1280,17 +1314,33 @@ def get_csv_analysis_detections(
     end_time: str | None = None,
     anomaly_status: str | None = None,
 ):
-    if csv_analysis_store.get(analysis_id) is None:
+    session = csv_analysis_store.get(analysis_id)
+    if session is None:
         raise HTTPException(status_code=404, detail="CSV analysis session not found.")
     if page < 1 or page_size < 1 or page_size > 500:
         raise HTTPException(
             status_code=400,
             detail="Page must be positive and page_size must be between 1 and 500.",
         )
+    unfiltered_completed_session = (
+        session["status"] == "completed"
+        and not classification
+        and not attack_family
+        and not protocol
+        and not search
+        and not start_time
+        and not end_time
+        and not anomaly_status
+    )
     return csv_analysis_store.detections(
         analysis_id,
         page=page,
         page_size=page_size,
+        total=(
+            session["total_records"]
+            if unfiltered_completed_session
+            else None
+        ),
         classification=classification,
         attack_family=attack_family,
         protocol=protocol,
@@ -1299,6 +1349,14 @@ def get_csv_analysis_detections(
         end_time=end_time,
         anomaly_status=anomaly_status,
     )
+
+
+@app.get("/api/csv/analyses/{analysis_id}/anomaly-summary")
+def get_csv_analysis_anomaly_summary(analysis_id: str):
+    summary = csv_analysis_store.anomaly_summary(analysis_id)
+    if summary is None:
+        raise HTTPException(status_code=404, detail="CSV analysis session not found.")
+    return summary
 
 
 @app.get("/api/csv/analyses/{analysis_id}/aggregates")
@@ -1513,7 +1571,10 @@ def get_detections(
     page_size: int | None = None,
     classification: str = "All",
     attack_family: str = "All",
+    protocol: str = "All",
     search: str | None = None,
+    start_time: str | None = None,
+    end_time: str | None = None,
 ):
     if data_source is not None and data_source not in {
         "Live Monitoring",
@@ -1566,12 +1627,21 @@ def get_detections(
                  or record.get("classification") == classification)
                 and (attack_family == "All"
                      or record.get("attack_family") == attack_family)
+                and (protocol == "All" or record.get("protocol") == protocol)
                 and (
                     not search
                     or search.lower() in " ".join(
                         str(record.get(field) or "")
                         for field in ("source_ip", "destination_ip", "protocol")
                     ).lower()
+                )
+                and (
+                    not start_time
+                    or str(record.get("timestamp") or "") >= start_time
+                )
+                and (
+                    not end_time
+                    or str(record.get("timestamp") or "") <= end_time
                 )
             )
 
@@ -1603,6 +1673,17 @@ def get_detections(
                     status_code=404,
                     detail="CSV analysis session not found.",
                 )
+            has_csv_filters = (
+                classification != "All"
+                or attack_family != "All"
+                or protocol != "All"
+                or bool(search)
+                or bool(start_time)
+                or bool(end_time)
+            )
+            use_session_summary = (
+                session["status"] == "completed" and not has_csv_filters
+            )
             csv_page = csv_analysis_store.detections(
                 analysis_id,
                 page=page if data_source == "CSV Analysis" else 1,
@@ -1613,16 +1694,53 @@ def get_detections(
                 ),
                 classification=classification,
                 attack_family=attack_family,
+                protocol=protocol,
                 search=search,
+                start_time=start_time,
+                end_time=end_time,
+                total=(
+                    session["total_records"]
+                    if use_session_summary
+                    else None
+                ),
             )
             csv_total = csv_page["total"]
             csv_output = csv_page["detections"]
-            csv_aggregates = csv_analysis_store.aggregates(
-                analysis_id,
-                classification=classification,
-                attack_family=attack_family,
-                search=search,
-            )
+            if use_session_summary:
+                csv_aggregates = {
+                    "attack_count": session["attack_count"],
+                    "normal_count": session["normal_count"],
+                    "attack_family_distribution": session[
+                        "attack_family_distribution"
+                    ],
+                }
+            elif session["status"] == "completed" and not search and (
+                classification in {"Attack", "Normal"}
+            ):
+                csv_aggregates = {
+                    "attack_count": (
+                        csv_total if classification == "Attack" else 0
+                    ),
+                    "normal_count": (
+                        csv_total if classification == "Normal" else 0
+                    ),
+                    "attack_family_distribution": (
+                        {attack_family: csv_total}
+                        if classification == "Attack"
+                        and attack_family != "All"
+                        else {}
+                    ),
+                }
+            else:
+                csv_aggregates = csv_analysis_store.aggregates(
+                    analysis_id,
+                    classification=classification,
+                    attack_family=attack_family,
+                    protocol=protocol,
+                    search=search,
+                    start_time=start_time,
+                    end_time=end_time,
+                )
 
         combined = live_output + csv_output
         combined.sort(

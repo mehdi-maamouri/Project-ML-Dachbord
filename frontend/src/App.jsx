@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   ShieldCheck, Home, Globe2, Search, ChartNoAxesColumn, Activity, BrainCircuit,
   ChartPie, FileText, Settings, Bell, UserCircle, Crosshair, Database, ArrowUpRight,
@@ -72,6 +72,7 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [now, setNow] = useState(new Date());
+  const dashboardRefreshInFlight = useRef(false);
   const online = api === "online";
 
   async function request(path, options = {}) {
@@ -87,6 +88,8 @@ export default function App() {
 
  
 async function refreshDashboard() {
+  if (dashboardRefreshInFlight.current) return;
+  dashboardRefreshInFlight.current = true;
   try {
     const detectionParams = new URLSearchParams({
       page: "1",
@@ -96,34 +99,23 @@ async function refreshDashboard() {
     if (selectedAnalysisId && dataSource !== "Live Monitoring") {
       detectionParams.set("analysis_id", selectedAnalysisId);
     }
-    const mapParams = new URLSearchParams({
-      source: "All",
-      classification: "All",
-      attack_family: "All",
-      data_source: dataSource,
-    });
-    if (selectedAnalysisId && dataSource !== "Live Monitoring") {
-      mapParams.set("analysis_id", selectedAnalysisId);
-    }
-    const [health, model, liveStatus, detectionData, mapData] = await Promise.all([
+    const [health, model, liveStatus] = await Promise.all([
       request("/api/health"),
       request("/api/model-info"),
       request("/api/live/status"),
-      request(`/api/detections?${detectionParams}`),
-      request(`/api/threat-map?${mapParams}`)
     ]);
 
     setApi(health.model_file_present ? "online" : "api-only");
     setModelInfo(model);
     setStatus(liveStatus);
 
+    const detectionData = await request(`/api/detections?${detectionParams}`);
     const combinedDetections = Array.isArray(detectionData.detections)
       ? detectionData.detections
       : [];
     const liveDetections = combinedDetections.filter(item => item.source === "Live Capture");
 
     setDetections(combinedDetections);
-    setThreatMap(mapData);
     setDetectionCounts({
       count: detectionData.count ?? combinedDetections.length,
       live_count: detectionData.live_count ?? liveDetections.length,
@@ -134,11 +126,13 @@ async function refreshDashboard() {
       live_hourly_activity: detectionData.live_hourly_activity || [],
     });
     setPredictions(liveDetections);
+    setMessage("");
 
   } catch (error) {
     console.error("Dashboard refresh error:", error);
-    setApi("offline");
     setMessage(error.message);
+  } finally {
+    dashboardRefreshInFlight.current = false;
   }
 }
 
@@ -158,6 +152,25 @@ async function refreshDashboard() {
       });
     return () => { active = false; };
   }, [selectedAnalysisId, dataSource]);
+
+  useEffect(() => {
+    let active = true;
+    const mapParams = new URLSearchParams({
+      source: "All",
+      classification: "All",
+      attack_family: "All",
+      data_source: dataSource,
+    });
+    if (selectedAnalysisId && dataSource !== "Live Monitoring") {
+      mapParams.set("analysis_id", selectedAnalysisId);
+    }
+    request(`/api/threat-map?${mapParams}`)
+      .then(data => { if (active) setThreatMap(data); })
+      .catch(error => {
+        if (active) console.error("Unable to load dashboard threat map:", error);
+      });
+    return () => { active = false; };
+  }, [dataSource, selectedAnalysisId]);
   useEffect(() => {
     refreshDashboard();
 
@@ -237,7 +250,15 @@ async function refreshDashboard() {
   ).slice(0, 15);
 
   const liveDetections = detections.filter(item => item.source === "Live Capture");
-  const includeCsv = dataSource !== "Live Monitoring" && Boolean(analysisAggregates);
+  const csvSummaryAggregates = selectedAnalysis ? {
+    total_records: selectedAnalysis.total_records,
+    attack_count: selectedAnalysis.attack_count,
+    normal_count: selectedAnalysis.normal_count,
+    attack_family_distribution: selectedAnalysis.attack_family_distribution || {},
+    hourly_activity: [],
+  } : null;
+  const activeCsvAggregates = analysisAggregates || csvSummaryAggregates;
+  const includeCsv = dataSource !== "Live Monitoring" && Boolean(activeCsvAggregates);
   const includeLive = dataSource !== "CSV Analysis";
   const liveAttackCount = includeLive
     ? (detectionCounts.live_attack_count
@@ -247,15 +268,15 @@ async function refreshDashboard() {
     ? (detectionCounts.live_normal_count
       ?? liveDetections.filter(item => item.classification === "Normal").length)
     : 0;
-  const overviewAttackCount = (includeCsv ? analysisAggregates.attack_count : 0) + liveAttackCount;
-  const overviewNormalCount = (includeCsv ? analysisAggregates.normal_count : 0) + liveNormalCount;
-  const overviewTotal = (includeCsv ? analysisAggregates.total_records : 0)
+  const overviewAttackCount = (includeCsv ? activeCsvAggregates.attack_count : 0) + liveAttackCount;
+  const overviewNormalCount = (includeCsv ? activeCsvAggregates.normal_count : 0) + liveNormalCount;
+  const overviewTotal = (includeCsv ? activeCsvAggregates.total_records : 0)
     + (includeLive ? detectionCounts.live_count : 0);
   const overviewAttackRate = overviewTotal
     ? ((overviewAttackCount / overviewTotal) * 100).toFixed(1)
     : "0.0";
   const overviewFamilyDistribution = {
-    ...(includeCsv ? analysisAggregates.attack_family_distribution : {}),
+    ...(includeCsv ? activeCsvAggregates.attack_family_distribution : {}),
   };
   if (includeLive) {
     const liveFamilies = Object.keys(detectionCounts.live_attack_family_distribution || {}).length
@@ -276,7 +297,7 @@ async function refreshDashboard() {
     .map(([name, count]) => ({ name, count }))
     .sort((left, right) => right.count - left.count);
   const overviewLiveAttacks = liveAttackCount;
-  const overviewHistoricalAttacks = includeCsv ? analysisAggregates.attack_count : 0;
+  const overviewHistoricalAttacks = includeCsv ? activeCsvAggregates.attack_count : 0;
   const latestLiveDetection = [...predictions]
     .map(item => item.timestamp)
     .filter(Boolean)
@@ -291,7 +312,7 @@ async function refreshDashboard() {
     {}
   );
   if (includeCsv) {
-    analysisAggregates.hourly_activity.forEach(item => {
+    activeCsvAggregates.hourly_activity.forEach(item => {
       const timestamp = `${item.hour}:00:00+00:00`;
       overviewActivity[timestamp] = (overviewActivity[timestamp] || 0) + item.count;
     });
@@ -479,7 +500,7 @@ async function refreshDashboard() {
               label="Total detections"
               value={overviewTotal.toLocaleString()}
               color="blue"
-              sub={`${(includeLive ? detectionCounts.live_count : 0).toLocaleString()} live · ${(includeCsv ? analysisAggregates.total_records : 0).toLocaleString()} historical`}
+              sub={`${(includeLive ? detectionCounts.live_count : 0).toLocaleString()} live · ${(includeCsv ? activeCsvAggregates.total_records : 0).toLocaleString()} historical`}
             />
 
             <Metric

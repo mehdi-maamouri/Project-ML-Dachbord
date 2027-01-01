@@ -268,6 +268,7 @@ class CsvAnalysisStore:
                 "attack_count",
                 "normal_count",
                 "total_rows",
+                "anomaly_summary",
                 "filename",
                 "format",
                 "status",
@@ -285,6 +286,7 @@ class CsvAnalysisStore:
             ),
             "attack_percentage": result.get("attack_percentage", 0),
             "normal_percentage": result.get("normal_percentage", 0),
+            "anomaly_summary": result.get("anomaly_summary", {}),
             "sample_predictions": result.get("sample_predictions", []),
         }
         completed_at = _now()
@@ -363,6 +365,71 @@ class CsvAnalysisStore:
                 (analysis_id,),
             ).fetchone()
         return self._session_payload(row)
+
+    def anomaly_summary(self, analysis_id):
+        with self._connection() as connection:
+            session = connection.execute(
+                """
+                SELECT status, total_records, summary_json
+                FROM csv_analysis_sessions WHERE analysis_id = ?
+                """,
+                (analysis_id,),
+            ).fetchone()
+            if session is None:
+                return None
+
+            summary = _decode(session["summary_json"], {})
+            cached = summary.get("anomaly_summary")
+            if (
+                session["status"] == "completed"
+                and cached
+                and cached.get("total_records") == session["total_records"]
+            ):
+                return {"analysis_id": analysis_id, **cached}
+
+            row = connection.execute(
+                """
+                SELECT COUNT(*) AS total,
+                    SUM(CASE WHEN anomaly_status = 'Anomalous' THEN 1 ELSE 0 END)
+                        AS anomalous,
+                    SUM(CASE WHEN anomaly_status = 'Normal' THEN 1 ELSE 0 END)
+                        AS normal,
+                    AVG(CAST(
+                        json_extract(record_json, '$.anomaly_score_normalized')
+                        AS REAL
+                    )) AS average_score
+                FROM csv_analysis_detections WHERE analysis_id = ?
+                """,
+                (analysis_id,),
+            ).fetchone()
+
+            total = row["total"] or 0
+            anomalous = row["anomalous"] or 0
+            normal = row["normal"] or 0
+            result = {
+                "total_records": total,
+                "anomalous_count": anomalous,
+                "normal_count": normal,
+                "unscored_count": max(0, total - anomalous - normal),
+                "anomaly_percentage": (
+                    round(anomalous / total * 100, 2) if total else 0
+                ),
+                "average_score": (
+                    round(row["average_score"], 6)
+                    if row["average_score"] is not None
+                    else None
+                ),
+            }
+            if session["status"] == "completed":
+                summary["anomaly_summary"] = result
+                connection.execute(
+                    """
+                    UPDATE csv_analysis_sessions SET summary_json = ?
+                    WHERE analysis_id = ?
+                    """,
+                    (json.dumps(summary), analysis_id),
+                )
+        return {"analysis_id": analysis_id, **result}
 
     def list(self, limit=100):
         with self._connection() as connection:
@@ -529,14 +596,22 @@ class CsvAnalysisStore:
             values.append(end_time)
         return " AND ".join(clauses), values
 
-    def detections(self, analysis_id, page=1, page_size=100, **filters):
+    def detections(
+        self,
+        analysis_id,
+        page=1,
+        page_size=100,
+        total=None,
+        **filters,
+    ):
         where, values = self._where(analysis_id, **filters)
         offset = (page - 1) * page_size
         with self._connection() as connection:
-            total = connection.execute(
-                f"SELECT COUNT(*) FROM csv_analysis_detections WHERE {where}",
-                values,
-            ).fetchone()[0]
+            if total is None:
+                total = connection.execute(
+                    f"SELECT COUNT(*) FROM csv_analysis_detections WHERE {where}",
+                    values,
+                ).fetchone()[0]
             rows = connection.execute(
                 f"""
                 SELECT record_json FROM csv_analysis_detections
@@ -682,34 +757,47 @@ class CsvAnalysisStore:
         )
         candidates = {}
         with self._connection() as connection:
-            total = connection.execute(
-                f"SELECT COUNT(*) FROM csv_analysis_detections WHERE {where}",
-                values,
-            ).fetchone()[0]
+            has_filters = (
+                classification != "All"
+                or attack_family != "All"
+                or start_time is not None
+                or end_time is not None
+            )
+            if has_filters:
+                total = connection.execute(
+                    f"SELECT COUNT(*) FROM csv_analysis_detections WHERE {where}",
+                    values,
+                ).fetchone()[0]
+            else:
+                total = connection.execute(
+                    """
+                    SELECT total_records FROM csv_analysis_sessions
+                    WHERE analysis_id = ?
+                    """,
+                    (analysis_id,),
+                ).fetchone()["total_records"]
             rows = connection.execute(
                 f"""
                 WITH endpoints AS (
-                    SELECT record_id, source_ip AS ip, classification,
-                        1 AS source_role, 0 AS destination_role
+                    SELECT source_ip AS ip, classification,
+                        1 AS source_role,
+                        CASE WHEN source_ip = destination_ip THEN 1 ELSE 0 END
+                            AS destination_role
                     FROM csv_analysis_detections
                     WHERE {where} AND source_ip IS NOT NULL AND source_ip != ''
                     UNION ALL
-                    SELECT record_id, destination_ip AS ip, classification,
+                    SELECT destination_ip AS ip, classification,
                         0 AS source_role, 1 AS destination_role
                     FROM csv_analysis_detections
-                    WHERE {where} AND destination_ip IS NOT NULL AND destination_ip != ''
-                ), unique_endpoints AS (
-                    SELECT record_id, ip, classification,
-                        MAX(source_role) AS source_role,
-                        MAX(destination_role) AS destination_role
-                    FROM endpoints GROUP BY record_id, ip, classification
+                    WHERE {where} AND destination_ip IS NOT NULL
+                        AND destination_ip != '' AND destination_ip != source_ip
                 )
                 SELECT ip, COUNT(*) AS count,
                     SUM(CASE WHEN classification = 'Attack' THEN 1 ELSE 0 END) AS attacks,
                     SUM(CASE WHEN classification = 'Normal' THEN 1 ELSE 0 END) AS normals,
                     MAX(source_role) AS source_ip_count,
                     MAX(destination_role) AS destination_ip_count
-                FROM unique_endpoints
+                FROM endpoints
                 GROUP BY ip ORDER BY count DESC, ip LIMIT ?
                 """,
                 [*values, *values, limit],

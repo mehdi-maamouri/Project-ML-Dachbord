@@ -49,10 +49,11 @@ export default function Reports() {
   async function loadContext() {
     try {
       if (dataSource !== "Live Monitoring" && selectedAnalysisId) {
-        const aggregates = await requestJson(
-          `/api/csv/analyses/${encodeURIComponent(selectedAnalysisId)}/aggregates`
+        setFamilies(
+          selectedAnalysis?.analysis_id === selectedAnalysisId
+            ? Object.keys(selectedAnalysis.attack_family_distribution || {}).sort()
+            : []
         );
-        setFamilies(Object.keys(aggregates.attack_family_distribution || {}).sort());
         return;
       }
       const detections = await requestJson("/api/detections?limit=20000");
@@ -79,6 +80,17 @@ export default function Reports() {
     loadContext();
     loadHistory();
   }, [dataSource, selectedAnalysisId]);
+
+  useEffect(() => {
+    if (
+      dataSource !== "Live Monitoring"
+      && selectedAnalysis?.analysis_id === selectedAnalysisId
+    ) {
+      setFamilies(
+        Object.keys(selectedAnalysis.attack_family_distribution || {}).sort()
+      );
+    }
+  }, [dataSource, selectedAnalysis, selectedAnalysisId]);
 
   function config() {
     return {

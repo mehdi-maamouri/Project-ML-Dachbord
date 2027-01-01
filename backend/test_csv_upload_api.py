@@ -106,6 +106,89 @@ def _poll_job(client, job_id):
     pytest.fail("CSV processing job did not finish in time.")
 
 
+def test_map_candidates_deduplicates_same_ip_within_a_detection(tmp_path):
+    store = CsvAnalysisStore(tmp_path / "csv-analyses.sqlite3")
+    analysis_id = "map-analysis"
+    store.create(analysis_id, "map.csv")
+    store.insert_detections(analysis_id, [
+        {
+            "row": 1,
+            "timestamp": "2026-12-27T20:06:30",
+            "source_ip": "8.8.8.8",
+            "destination_ip": "8.8.8.8",
+            "classification": "Attack",
+            "attack_family": "Probe",
+        },
+        {
+            "row": 2,
+            "timestamp": "2026-12-27T20:06:40",
+            "source_ip": "8.8.8.8",
+            "destination_ip": "1.1.1.1",
+            "classification": "Normal",
+        },
+    ])
+    store.complete(analysis_id, {
+        "format": "Pre-engineered",
+        "total_rows": 2,
+        "attack_count": 1,
+        "normal_count": 1,
+        "attack_family_distribution": {"Probe": 1},
+    })
+
+    candidates = store.map_candidates(analysis_id)
+    by_ip = {item["ip"]: item for item in candidates["candidates"]}
+
+    assert candidates["filtered_record_count"] == 2
+    assert by_ip["8.8.8.8"]["count"] == 2
+    assert by_ip["8.8.8.8"]["attack_count"] == 1
+    assert by_ip["8.8.8.8"]["normal_count"] == 1
+    assert by_ip["8.8.8.8"]["destination_ip_count"] == 1
+    assert by_ip["1.1.1.1"]["count"] == 1
+    assert by_ip["1.1.1.1"]["destination_ip_count"] == 1
+
+
+def test_anomaly_summary_uses_persisted_scores_and_is_cached(tmp_path):
+    store = CsvAnalysisStore(tmp_path / "csv-analyses.sqlite3")
+    analysis_id = "anomaly-analysis"
+    store.create(analysis_id, "anomaly.csv")
+    store.insert_detections(analysis_id, [
+        {
+            "row": 1,
+            "timestamp": "2026-12-27T20:06:30",
+            "anomaly_status": "Anomalous",
+            "anomaly_score_normalized": 0.9,
+        },
+        {
+            "row": 2,
+            "timestamp": "2026-12-27T20:06:40",
+            "anomaly_status": "Normal",
+            "anomaly_score_normalized": 0.3,
+        },
+    ])
+    store.complete(analysis_id, {
+        "format": "Pre-engineered",
+        "total_rows": 2,
+        "attack_count": 1,
+        "normal_count": 1,
+    })
+
+    summary = store.anomaly_summary(analysis_id)
+
+    assert summary == {
+        "analysis_id": analysis_id,
+        "total_records": 2,
+        "anomalous_count": 1,
+        "normal_count": 1,
+        "unscored_count": 0,
+        "anomaly_percentage": 50.0,
+        "average_score": 0.6,
+    }
+    assert store.anomaly_summary(analysis_id) == summary
+    assert store.get(analysis_id)["anomaly_summary"] == {
+        key: value for key, value in summary.items() if key != "analysis_id"
+    }
+
+
 def test_preengineered_upload_keeps_prediction_mode(api_client):
     client, observed_batches = api_client
     data = {column: [0, 0] for column in MODEL_COLUMNS}
@@ -190,6 +273,12 @@ def test_raw_job_sorts_globally_and_carries_behavior_across_batches(
     assert session["normal_count"] == 3
     assert session["attack_family_distribution"] == {"Probe": 2}
 
+    anomaly_summary = client.get(
+        f"/api/csv/analyses/{result['analysis_id']}/anomaly-summary"
+    ).json()
+    assert anomaly_summary["total_records"] == 5
+    assert anomaly_summary["unscored_count"] == 5
+
     page = client.get(
         f"/api/csv/analyses/{result['analysis_id']}/detections",
         params={"page": 2, "page_size": 2},
@@ -205,6 +294,45 @@ def test_raw_job_sorts_globally_and_carries_behavior_across_batches(
     assert aggregates["total_records"] == 5
     assert aggregates["attack_count"] == 2
     assert aggregates["normal_count"] == 3
+
+    def unexpected_aggregate_query(*args, **kwargs):
+        pytest.fail("Unfiltered paginated detections should use saved session totals.")
+
+    monkeypatch.setattr(
+        main.csv_analysis_store,
+        "aggregates",
+        unexpected_aggregate_query,
+    )
+    overview_detections = client.get(
+        "/api/detections",
+        params={
+            "analysis_id": result["analysis_id"],
+            "data_source": "CSV Analysis",
+            "page_size": 2,
+        },
+    ).json()
+    assert overview_detections["count"] == 5
+    assert overview_detections["attack_count"] == 2
+    assert overview_detections["normal_count"] == 3
+    assert overview_detections["attack_family_distribution"] == {"Probe": 2}
+    assert len(overview_detections["detections"]) == 2
+
+    attack_detections = client.get(
+        "/api/detections",
+        params={
+            "analysis_id": result["analysis_id"],
+            "data_source": "CSV Analysis",
+            "classification": "Attack",
+            "page_size": 2,
+        },
+    ).json()
+    assert attack_detections["count"] == 2
+    assert attack_detections["attack_count"] == 2
+    assert attack_detections["normal_count"] == 0
+    assert all(
+        item["classification"] == "Attack"
+        for item in attack_detections["detections"]
+    )
 
     database_path = main.csv_analysis_store.path
     monkeypatch.setattr(

@@ -90,6 +90,7 @@ export default function ThreatDetection() {
 
   useEffect(() => {
     loadDetections();
+    if (dataSource === "CSV Analysis") return undefined;
     const timer = setInterval(loadDetections, 2000);
     return () => clearInterval(timer);
   }, [

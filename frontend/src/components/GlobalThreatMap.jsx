@@ -18,7 +18,7 @@ function displayValue(value) {
 }
 
 export default function GlobalThreatMap() {
-  const { dataSource, selectedAnalysisId } = useAnalysisContext();
+  const { dataSource, selectedAnalysis, selectedAnalysisId } = useAnalysisContext();
   const [result, setResult] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -30,9 +30,12 @@ export default function GlobalThreatMap() {
   const [selected, setSelected] = useState(null);
 
   const families = useMemo(() => {
+    if (selectedAnalysis && dataSource !== "Live Monitoring") {
+      return Object.keys(selectedAnalysis.attack_family_distribution || {}).sort();
+    }
     if (!result?.markers) return [];
     return [...new Set(result.markers.flatMap(marker => Object.keys(marker.attack_families || {})))].sort();
-  }, [result]);
+  }, [dataSource, result, selectedAnalysis]);
 
   async function loadThreatMap() {
     setLoading(true);
@@ -85,6 +88,17 @@ export default function GlobalThreatMap() {
 
   const markers = result?.markers || [];
   const connections = result?.connections || [];
+  const unfilteredCsvView = Boolean(
+    selectedAnalysis
+    && dataSource === "CSV Analysis"
+    && source === "All"
+    && classification === "All"
+    && attackFamily === "All"
+    && !startTime
+    && !endTime
+  );
+  const filteredRecordCount = result?.filtered_record_count
+    ?? (unfilteredCsvView ? selectedAnalysis.total_records : 0);
 
   return (
     <div className="threat-map-page">
@@ -95,6 +109,9 @@ export default function GlobalThreatMap() {
       </div>
 
       {error && <div className="csv-error threat-map-error" role="alert"><AlertCircle size={18}/><span>{error}</span></div>}
+      {loading && unfilteredCsvView && (
+        <p role="status">Loading geolocation aggregates for {selectedAnalysis.filename}; the saved session contains {selectedAnalysis.total_records.toLocaleString()} detections.</p>
+      )}
 
       <section className="panel threat-map-filter-panel">
         <div className="panel-head"><div><Target/><b>Map filters</b></div><button type="button" className="threat-map-reset" onClick={resetFilters}>Reset filters</button></div>
@@ -108,7 +125,7 @@ export default function GlobalThreatMap() {
       </section>
 
       <div className="threat-map-metrics">
-        <div className="capture-stat"><small>Filtered detections</small><strong>{(result?.filtered_record_count ?? 0).toLocaleString()}</strong></div>
+        <div className="capture-stat"><small>Filtered detections</small><strong>{filteredRecordCount.toLocaleString()}</strong></div>
         <div className="capture-stat"><small>Public IPs eligible</small><strong>{(result?.eligible_public_ip_count ?? 0).toLocaleString()}</strong></div>
         <div className="capture-stat"><small>Map locations</small><strong>{(result?.marker_count ?? 0).toLocaleString()}</strong></div>
         <div className="capture-stat"><small>Private/invalid excluded</small><strong>{((result?.excluded_ip_count ?? 0) + (result?.invalid_ip_count ?? 0)).toLocaleString()}</strong></div>

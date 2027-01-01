@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useAnalysisContext } from "../AnalysisContext.jsx";
 import {
   AlertCircle,
@@ -32,6 +32,7 @@ export default function CsvAnalysis() {
   const [localResult, setLocalResult] = useState(null);
   const [progress, setProgress] = useState(null);
   const [error, setError] = useState("");
+  const [progressError, setProgressError] = useState("");
   const fileInput = useRef(null);
   const {
     analyses,
@@ -52,12 +53,85 @@ export default function CsvAnalysis() {
       }
     : localResult;
   const storedProgress = selectedSession?.metadata?.progress;
-  const visibleProgress = storedProgress || progress;
+  const currentProgress = progress?.analysis_id === selectedAnalysisId
+    ? progress
+    : null;
+  const visibleProgress = currentProgress || storedProgress;
+
+  useEffect(() => {
+    setProgressError("");
+  }, [selectedAnalysisId]);
+
+  useEffect(() => {
+    if (
+      busy
+      || !selectedAnalysisId
+      || !["queued", "running"].includes(selectedSession?.status)
+    ) {
+      return undefined;
+    }
+
+    let active = true;
+    let timeout;
+    const poll = async () => {
+      try {
+        const response = await fetch(
+          `${CSV_JOB_URL}/${encodeURIComponent(selectedAnalysisId)}`
+        );
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          const detail = data.detail;
+          throw new Error(
+            typeof detail === "string"
+              ? detail
+              : detail?.message || JSON.stringify(detail)
+                || "Unable to refresh CSV analysis progress."
+          );
+        }
+        if (!active) return;
+
+        setProgress(data);
+        setProgressError("");
+        if (data.status === "completed") {
+          setLocalResult(data.result);
+          refreshAnalyses().catch(refreshError => {
+            if (active) setError(refreshError.message);
+          });
+          return;
+        }
+        if (data.status === "failed") {
+          setError(
+            typeof data.error === "string"
+              ? data.error
+              : JSON.stringify(data.error) || "CSV analysis failed."
+          );
+          refreshAnalyses().catch(refreshError => {
+            if (active) setError(refreshError.message);
+          });
+          return;
+        }
+      } catch (requestError) {
+        if (!active) return;
+        setProgressError(
+          requestError.message || "Unable to refresh CSV analysis progress."
+        );
+      }
+
+      if (active) timeout = setTimeout(poll, 1000);
+    };
+
+    poll();
+    return () => {
+      active = false;
+      clearTimeout(timeout);
+    };
+  }, [busy, refreshAnalyses, selectedAnalysisId, selectedSession?.status]);
 
   function selectFile(event) {
     const selected = event.target.files?.[0] || null;
     setProgress(null);
     setError("");
+    setProgressError("");
 
     if (selected && !selected.name.toLowerCase().endsWith(".csv")) {
       setCsvFile(null);
@@ -73,6 +147,7 @@ export default function CsvAnalysis() {
     setCsvFile(null);
     setProgress(null);
     setError("");
+    setProgressError("");
     if (fileInput.current) fileInput.current.value = "";
   }
 
@@ -84,6 +159,7 @@ export default function CsvAnalysis() {
 
     setBusy(true);
     setError("");
+    setProgressError("");
     setProgress(null);
 
     try {
@@ -213,10 +289,10 @@ export default function CsvAnalysis() {
             </label>
           )}
 
-          {error && (
+          {(error || progressError) && (
             <div className="csv-error" role="alert">
               <AlertCircle size={18} />
-              <span>{error}</span>
+              <span>{error || progressError}</span>
             </div>
           )}
 
