@@ -106,7 +106,10 @@ def _poll_job(client, job_id):
     pytest.fail("CSV processing job did not finish in time.")
 
 
-def test_map_candidates_deduplicates_same_ip_within_a_detection(tmp_path):
+def test_map_candidates_deduplicates_same_ip_within_a_detection(
+    tmp_path,
+    monkeypatch,
+):
     store = CsvAnalysisStore(tmp_path / "csv-analyses.sqlite3")
     analysis_id = "map-analysis"
     store.create(analysis_id, "map.csv")
@@ -145,6 +148,17 @@ def test_map_candidates_deduplicates_same_ip_within_a_detection(tmp_path):
     assert by_ip["8.8.8.8"]["destination_ip_count"] == 1
     assert by_ip["1.1.1.1"]["count"] == 1
     assert by_ip["1.1.1.1"]["destination_ip_count"] == 1
+
+    reloaded_store = CsvAnalysisStore(store.path)
+    monkeypatch.setattr(
+        reloaded_store,
+        "_where",
+        lambda *args, **kwargs: pytest.fail(
+            "Completed map candidates should load from persistent cache."
+        ),
+    )
+    assert reloaded_store.map_candidates(analysis_id) == candidates
+    assert "map_candidates_cache" not in reloaded_store.get(analysis_id)
 
 
 def test_anomaly_summary_uses_persisted_scores_and_is_cached(tmp_path):

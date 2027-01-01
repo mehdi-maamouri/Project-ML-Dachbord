@@ -169,6 +169,7 @@ class CsvAnalysisStore:
         if row is None:
             return None
         summary = _decode(row["summary_json"], {})
+        summary.pop("map_candidates_cache", None)
         return {
             "analysis_id": row["analysis_id"],
             "filename": row["filename"],
@@ -748,6 +749,29 @@ class CsvAnalysisStore:
         end_time=None,
         limit=200,
     ):
+        has_filters = (
+            classification != "All"
+            or attack_family != "All"
+            or start_time is not None
+            or end_time is not None
+        )
+        cacheable = not has_filters and limit == 200
+        if cacheable:
+            with self._connection() as connection:
+                session = connection.execute(
+                    """
+                    SELECT status, summary_json FROM csv_analysis_sessions
+                    WHERE analysis_id = ?
+                    """,
+                    (analysis_id,),
+                ).fetchone()
+            if session is not None and session["status"] == "completed":
+                cached = _decode(session["summary_json"], {}).get(
+                    "map_candidates_cache"
+                )
+                if cached is not None:
+                    return cached
+
         where, values = self._where(
             analysis_id,
             classification=classification,
@@ -757,12 +781,6 @@ class CsvAnalysisStore:
         )
         candidates = {}
         with self._connection() as connection:
-            has_filters = (
-                classification != "All"
-                or attack_family != "All"
-                or start_time is not None
-                or end_time is not None
-            )
             if has_filters:
                 total = connection.execute(
                     f"SELECT COUNT(*) FROM csv_analysis_detections WHERE {where}",
@@ -843,13 +861,33 @@ class CsvAnalysisStore:
                     "destination_ip_count": row["destination_ip_count"],
                     "attack_families": families_by_ip.get(row["ip"], {}),
                 }
-        return {
+        result = {
             "filtered_record_count": total,
             "candidates": sorted(
                 candidates.values(),
                 key=lambda item: (-item["count"], item["ip"]),
             )[:limit],
         }
+        if cacheable:
+            with self._connection() as connection:
+                session = connection.execute(
+                    """
+                    SELECT status, summary_json FROM csv_analysis_sessions
+                    WHERE analysis_id = ?
+                    """,
+                    (analysis_id,),
+                ).fetchone()
+                if session is not None and session["status"] == "completed":
+                    summary = _decode(session["summary_json"], {})
+                    summary["map_candidates_cache"] = result
+                    connection.execute(
+                        """
+                        UPDATE csv_analysis_sessions SET summary_json = ?
+                        WHERE analysis_id = ?
+                        """,
+                        (json.dumps(summary), analysis_id),
+                    )
+        return result
 
     def ip_detections(
         self,
