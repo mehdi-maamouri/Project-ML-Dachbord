@@ -7,6 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import main
+from csv_analysis_store import CsvAnalysisStore
 from feature_engineering import MODEL_COLUMNS
 
 
@@ -16,7 +17,7 @@ class FakeAnomalyScorer:
 
 
 @pytest.fixture
-def api_client(monkeypatch):
+def api_client(monkeypatch, tmp_path):
     observed_batches = []
 
     def predict_dataframe(frame, model_bundle):
@@ -46,6 +47,12 @@ def api_client(monkeypatch):
         "get_isolation_detector",
         lambda: FakeAnomalyScorer(),
     )
+    monkeypatch.setattr(
+        main,
+        "csv_analysis_store",
+        CsvAnalysisStore(tmp_path / "csv-analyses.sqlite3"),
+    )
+    monkeypatch.setattr(main, "historical_detections", [])
     with TestClient(main.app) as client:
         yield client, observed_batches
 
@@ -172,6 +179,50 @@ def test_raw_job_sorts_globally_and_carries_behavior_across_batches(
     assert "class" not in observed_batches[0].columns
     assert result["attack_count"] == 2
     assert result["normal_count"] == 3
+    assert result["analysis_id"] == response.json()["analysis_id"]
+
+    session = client.get(
+        f"/api/csv/analyses/{result['analysis_id']}"
+    ).json()
+    assert session["status"] == "completed"
+    assert session["total_records"] == 5
+    assert session["attack_count"] == 2
+    assert session["normal_count"] == 3
+    assert session["attack_family_distribution"] == {"Probe": 2}
+
+    page = client.get(
+        f"/api/csv/analyses/{result['analysis_id']}/detections",
+        params={"page": 2, "page_size": 2},
+    ).json()
+    assert page["total"] == 5
+    assert page["page"] == 2
+    assert len(page["detections"]) == 2
+    assert page["detections"][0]["source_ip"] == "192.168.1.10"
+
+    aggregates = client.get(
+        f"/api/csv/analyses/{result['analysis_id']}/aggregates"
+    ).json()
+    assert aggregates["total_records"] == 5
+    assert aggregates["attack_count"] == 2
+    assert aggregates["normal_count"] == 3
+
+    database_path = main.csv_analysis_store.path
+    monkeypatch.setattr(
+        main,
+        "csv_analysis_store",
+        CsvAnalysisStore(database_path),
+    )
+    restored = client.get(
+        f"/api/csv/analyses/{result['analysis_id']}"
+    ).json()
+    assert restored["filename"] == "raw.csv"
+    assert restored["total_records"] == 5
+    main.csv_jobs.pop(result["analysis_id"], None)
+    restored_job = client.get(
+        f"/api/predict/csv/jobs/{result['analysis_id']}"
+    ).json()
+    assert restored_job["status"] == "completed"
+    assert restored_job["result"]["analysis_id"] == result["analysis_id"]
 
 
 def test_raw_job_reports_rejected_timestamps_and_imputable_values(api_client):
@@ -206,3 +257,254 @@ def test_raw_job_reports_rejected_timestamps_and_imputable_values(api_client):
     assert result["invalid_feature_records"] >= 1
     assert result["invalid_feature_reasons"]["Duration"] >= 1
     assert not list(Path(main.CSV_JOB_ROOT).glob("csv-stage-*"))
+
+
+def test_csv_and_live_records_remain_distinct_and_reports_use_session(api_client, monkeypatch):
+    client, _ = api_client
+    response = client.post(
+        "/api/predict/csv/jobs",
+        files={"file": ("session.csv", _raw_csv(_raw_rows()), "text/csv")},
+    )
+    job = _poll_job(client, response.json()["job_id"])
+    analysis_id = job["analysis_id"]
+
+    class FakeLivePipeline:
+        def get_predictions(self, max_batches):
+            return [{
+                "predictions": [{
+                    "classification": "Attack",
+                    "attack_family": "LiveFamily",
+                    "confidence": 0.95,
+                    "attack_probability": 0.95,
+                    "family_confidence": 0.9,
+                }],
+                "flows": pd.DataFrame([{
+                    "Date first seen": "2026-12-27T21:00:00",
+                    "Src IP Addr": "10.0.0.2",
+                    "Dst IP Addr": "10.0.0.3",
+                    "Src Pt": 1234,
+                    "Dst Pt": 443,
+                    "Proto": "TCP",
+                }]),
+                "anomalies": [{}],
+            }]
+
+    monkeypatch.setattr(main, "live_pipeline", FakeLivePipeline())
+    combined = client.get(
+        "/api/detections",
+        params={
+            "analysis_id": analysis_id,
+            "data_source": "Combined",
+            "page": 1,
+            "page_size": 20,
+        },
+    ).json()
+    assert combined["count"] == 6
+    assert combined["live_count"] == 1
+    assert combined["historical_count"] == 5
+    assert {item["source"] for item in combined["detections"]} == {
+        "Live Capture",
+        "Historical CSV",
+    }
+
+    csv_only = client.get(
+        "/api/detections",
+        params={
+            "analysis_id": analysis_id,
+            "data_source": "CSV Analysis",
+            "page_size": 20,
+        },
+    ).json()
+    assert csv_only["count"] == 5
+    assert {item["source"] for item in csv_only["detections"]} == {"Historical CSV"}
+
+    map_data = client.get(
+        "/api/threat-map",
+        params={
+            "analysis_id": analysis_id,
+            "data_source": "CSV Analysis",
+        },
+    ).json()
+    assert map_data["filtered_record_count"] == 5
+    assert all(
+        "10.0.0.2" not in marker["ip_addresses"]
+        for marker in map_data["markers"]
+    )
+
+    report = client.post(
+        "/api/reports/preview",
+        json={
+            "report_type": "Attack Detection Report",
+            "source": "CSV Analysis",
+            "analysis_id": analysis_id,
+        },
+    ).json()
+    assert report["source"] == "CSV Analysis"
+    assert report["statistics"]["total_records"] == 2
+    assert report["statistics"]["attacks"] == 2
+    assert all(item["source"] == "Historical CSV" for item in report["records"])
+
+    exported = client.post(
+        "/api/reports/export",
+        json={
+            "report_type": "Attack Detection Report",
+            "source": "CSV Analysis",
+            "analysis_id": analysis_id,
+            "format": "CSV",
+        },
+    )
+    assert exported.status_code == 200
+    assert len(exported.text.splitlines()) == 3
+
+    oversized_page = client.get(
+        f"/api/csv/analyses/{analysis_id}/detections",
+        params={"page_size": 501},
+    )
+    assert oversized_page.status_code == 400
+
+
+def test_failed_csv_session_retains_processing_error(api_client):
+    client, _ = api_client
+    response = client.post(
+        "/api/predict/csv/jobs",
+        files={"file": ("unsupported.csv", b"unrelated,column\nx,y\n", "text/csv")},
+    )
+    job = _poll_job(client, response.json()["job_id"])
+    assert job["status"] == "failed"
+
+    session = client.get(
+        f"/api/csv/analyses/{response.json()['analysis_id']}"
+    ).json()
+    assert session["status"] == "failed"
+    assert "match neither" in session["errors"][-1]
+
+
+def test_analysis_history_is_paginated_filterable_and_summarized(api_client):
+    client, _ = api_client
+    store = main.csv_analysis_store
+    store.create("completed-analysis", "alpha.csv")
+    store.complete("completed-analysis", {
+        "format": "Pre-engineered",
+        "total_rows": 3,
+        "attack_count": 1,
+        "normal_count": 2,
+        "processing_seconds": 0.25,
+    })
+    store.create("failed-analysis", "beta.csv")
+    store.fail("failed-analysis", "invalid columns")
+    store.create("queued-analysis", "gamma.csv")
+
+    history = client.get(
+        "/api/csv/analyses",
+        params={"page": 1, "page_size": 1},
+    ).json()
+    assert history["count"] == 3
+    assert len(history["analyses"]) == 1
+    assert history["summary"] == {
+        "analysis_count": 3,
+        "completed_count": 1,
+        "failed_count": 1,
+        "processing_count": 1,
+        "total_records": 3,
+        "attack_count": 1,
+        "normal_count": 2,
+    }
+
+    completed = client.get(
+        "/api/csv/analyses",
+        params={"search": "alpha", "status": "completed"},
+    ).json()["analyses"][0]
+    assert completed["filename"] == "alpha.csv"
+    assert completed["completed_at"]
+    assert completed["processing_duration_seconds"] == 0.25
+    assert completed["format"] == "Pre-engineered"
+
+    failed = client.get(
+        "/api/csv/analyses",
+        params={"search": "failed-analysis", "status": "failed"},
+    ).json()
+    assert failed["count"] == 1
+    assert failed["analyses"][0]["errors"] == ["invalid columns"]
+
+    processing = client.get(
+        "/api/csv/analyses",
+        params={"status": "processing"},
+    ).json()
+    assert processing["count"] == 1
+    assert processing["analyses"][0]["status"] == "queued"
+
+    created_date = completed["created_at"][:10]
+    date_filtered = client.get(
+        "/api/csv/analyses",
+        params={"start_date": created_date, "end_date": created_date},
+    ).json()
+    assert date_filtered["count"] == 3
+    assert client.get(
+        "/api/csv/analyses",
+        params={"page_size": 501},
+    ).status_code == 400
+    assert client.get(
+        "/api/csv/analyses",
+        params={"status": "unknown"},
+    ).status_code == 400
+
+
+def test_deleting_csv_analysis_cascades_only_its_records(api_client, monkeypatch):
+    client, _ = api_client
+    store = main.csv_analysis_store
+    store.create("delete-me", "delete.csv")
+    store.complete("delete-me", {
+        "format": "Raw CIDDS-001",
+        "total_rows": 1,
+        "attack_count": 1,
+        "normal_count": 0,
+    })
+    store.insert_detections("delete-me", [{
+        "row": 1,
+        "timestamp": "2026-12-27T20:06:01",
+        "source_ip": "192.168.1.10",
+        "destination_ip": "8.8.8.8",
+        "classification": "Attack",
+    }])
+    store.create("active-analysis", "active.csv")
+
+    class FakeLivePipeline:
+        def get_predictions(self, max_batches):
+            return [{
+                "predictions": [{
+                    "classification": "Normal",
+                    "attack_family": None,
+                    "confidence": 0.99,
+                    "attack_probability": 0.01,
+                    "family_confidence": None,
+                }],
+                "flows": pd.DataFrame([{
+                    "Date first seen": "2026-12-27T21:00:00",
+                    "Src IP Addr": "10.0.0.2",
+                    "Dst IP Addr": "10.0.0.3",
+                    "Src Pt": 1234,
+                    "Dst Pt": 443,
+                    "Proto": "TCP",
+                }]),
+            }]
+
+    monkeypatch.setattr(main, "live_pipeline", FakeLivePipeline())
+    assert client.delete("/api/csv/analyses/active-analysis").status_code == 409
+    deleted = client.delete("/api/csv/analyses/delete-me")
+    assert deleted.status_code == 200
+    assert deleted.json() == {"deleted": True, "analysis_id": "delete-me"}
+    assert client.get("/api/csv/analyses/delete-me").status_code == 404
+
+    with store._connection() as connection:
+        remaining_detections = connection.execute(
+            "SELECT COUNT(*) FROM csv_analysis_detections WHERE analysis_id = ?",
+            ("delete-me",),
+        ).fetchone()[0]
+    assert remaining_detections == 0
+
+    live = client.get(
+        "/api/detections",
+        params={"data_source": "Live Monitoring", "page_size": 20},
+    ).json()
+    assert live["count"] == 1
+    assert live["detections"][0]["source"] == "Live Capture"

@@ -9,6 +9,7 @@ import {
   PieChart, Pie, Cell, BarChart, Bar
 } from "recharts";
 import CsvAnalysis from "./components/CsvAnalysis.jsx";
+import AnalysisHistory from "./components/AnalysisHistory.jsx";
 import AiExplainability from "./components/AiExplainability.jsx";
 import ThreatDetection from "./components/ThreatDetection.jsx";
 import AttackAnalysis from "./components/AttackAnalysis.jsx";
@@ -18,9 +19,10 @@ import Reports from "./components/Reports.jsx";
 import GlobalThreatMap from "./components/GlobalThreatMap.jsx";
 import LeafletThreatMap from "./components/LeafletThreatMap.jsx";
 import SettingsPage from "./components/Settings.jsx";
+import { useAnalysisContext } from "./AnalysisContext.jsx";
 
 const nav = [
-  [Home,"Overview"],[Database,"CSV Analysis"],[Globe2,"Global Threat Map"],[Search,"Threat Detection"],
+  [Home,"Overview"],[Database,"CSV Analysis"],[Clock3,"Analysis History"],[Globe2,"Global Threat Map"],[Search,"Threat Detection"],
   [ChartNoAxesColumn,"Attack Analysis"],[Activity,"Anomaly Detection"],
   [BrainCircuit,"AI Explainability"],[ChartPie,"Model Performance"],
   [FileText,"Reports"],[Settings,"Settings"]
@@ -45,6 +47,14 @@ const threatMix = [{name:"Normal",value:38,color:"#14b8a6"},{name:"DoS",value:22
 const API_BASE = "http://127.0.0.1:8000";
 
 export default function App() {
+  const {
+    analyses,
+    dataSource,
+    selectedAnalysis,
+    selectedAnalysisId,
+    selectAnalysis,
+    setDataSource,
+  } = useAnalysisContext();
   const [active, setActive] = useState("Overview");
   const [api, setApi] = useState("checking");
   const [modelInfo, setModelInfo] = useState(null);
@@ -53,6 +63,7 @@ export default function App() {
   const [detections, setDetections] = useState([]);
   const [detectionCounts, setDetectionCounts] = useState({ count: 0, live_count: 0, historical_count: 0 });
   const [threatMap, setThreatMap] = useState(null);
+  const [analysisAggregates, setAnalysisAggregates] = useState(null);
   const [interfaceId, setInterfaceId] = useState(() => localStorage.getItem("cybershield-default-interface") || "4");
   const [refreshInterval, setRefreshInterval] = useState(() => {
     const saved = Number(localStorage.getItem("cybershield-refresh-interval") || 2000);
@@ -77,12 +88,29 @@ export default function App() {
  
 async function refreshDashboard() {
   try {
+    const detectionParams = new URLSearchParams({
+      page: "1",
+      page_size: "100",
+      data_source: dataSource,
+    });
+    if (selectedAnalysisId && dataSource !== "Live Monitoring") {
+      detectionParams.set("analysis_id", selectedAnalysisId);
+    }
+    const mapParams = new URLSearchParams({
+      source: "All",
+      classification: "All",
+      attack_family: "All",
+      data_source: dataSource,
+    });
+    if (selectedAnalysisId && dataSource !== "Live Monitoring") {
+      mapParams.set("analysis_id", selectedAnalysisId);
+    }
     const [health, model, liveStatus, detectionData, mapData] = await Promise.all([
       request("/api/health"),
       request("/api/model-info"),
       request("/api/live/status"),
-      request("/api/detections?limit=20000"),
-      request("/api/threat-map?source=All&classification=All&attack_family=All")
+      request(`/api/detections?${detectionParams}`),
+      request(`/api/threat-map?${mapParams}`)
     ]);
 
     setApi(health.model_file_present ? "online" : "api-only");
@@ -99,7 +127,11 @@ async function refreshDashboard() {
     setDetectionCounts({
       count: detectionData.count ?? combinedDetections.length,
       live_count: detectionData.live_count ?? liveDetections.length,
-      historical_count: detectionData.historical_count ?? combinedDetections.length - liveDetections.length
+      historical_count: detectionData.historical_count ?? combinedDetections.length - liveDetections.length,
+      live_attack_count: detectionData.live_attack_count ?? 0,
+      live_normal_count: detectionData.live_normal_count ?? 0,
+      live_attack_family_distribution: detectionData.live_attack_family_distribution || {},
+      live_hourly_activity: detectionData.live_hourly_activity || [],
     });
     setPredictions(liveDetections);
 
@@ -109,6 +141,23 @@ async function refreshDashboard() {
     setMessage(error.message);
   }
 }
+
+  useEffect(() => {
+    if (dataSource === "Live Monitoring" || !selectedAnalysisId) {
+      setAnalysisAggregates(null);
+      return;
+    }
+    let active = true;
+    request(`/api/csv/analyses/${encodeURIComponent(selectedAnalysisId)}/aggregates`)
+      .then(data => { if (active) setAnalysisAggregates(data); })
+      .catch(error => {
+        if (active) {
+          setAnalysisAggregates(null);
+          console.error("Unable to load CSV analysis aggregates:", error);
+        }
+      });
+    return () => { active = false; };
+  }, [selectedAnalysisId, dataSource]);
   useEffect(() => {
     refreshDashboard();
 
@@ -119,7 +168,7 @@ async function refreshDashboard() {
       clearInterval(refreshTimer);
       clearInterval(clockTimer);
     };
-  }, [refreshInterval]);
+  }, [refreshInterval, dataSource, selectedAnalysisId]);
 
   async function startCapture() {
     if (!interfaceId.trim()) {
@@ -187,44 +236,66 @@ async function refreshDashboard() {
     String(right.timestamp || "").localeCompare(String(left.timestamp || ""))
   ).slice(0, 15);
 
-  const overviewAttackCount = detections.filter(item => item.classification === "Attack").length;
-  const overviewNormalCount = detections.filter(item => item.classification === "Normal").length;
-  const overviewAttackRate = detections.length
-    ? ((overviewAttackCount / detections.length) * 100).toFixed(1)
+  const liveDetections = detections.filter(item => item.source === "Live Capture");
+  const includeCsv = dataSource !== "Live Monitoring" && Boolean(analysisAggregates);
+  const includeLive = dataSource !== "CSV Analysis";
+  const liveAttackCount = includeLive
+    ? (detectionCounts.live_attack_count
+      ?? liveDetections.filter(item => item.classification === "Attack").length)
+    : 0;
+  const liveNormalCount = includeLive
+    ? (detectionCounts.live_normal_count
+      ?? liveDetections.filter(item => item.classification === "Normal").length)
+    : 0;
+  const overviewAttackCount = (includeCsv ? analysisAggregates.attack_count : 0) + liveAttackCount;
+  const overviewNormalCount = (includeCsv ? analysisAggregates.normal_count : 0) + liveNormalCount;
+  const overviewTotal = (includeCsv ? analysisAggregates.total_records : 0)
+    + (includeLive ? detectionCounts.live_count : 0);
+  const overviewAttackRate = overviewTotal
+    ? ((overviewAttackCount / overviewTotal) * 100).toFixed(1)
     : "0.0";
-  const overviewFamilies = [...new Set(
-    detections
-      .filter(item => item.classification === "Attack" && item.attack_family)
-      .map(item => item.attack_family)
-  )].length;
-  const overviewFamilyDistribution = detections
-    .filter(item => item.classification === "Attack" && item.attack_family)
-    .reduce((groups, item) => {
-      groups[item.attack_family] = (groups[item.attack_family] || 0) + 1;
-      return groups;
-    }, {});
+  const overviewFamilyDistribution = {
+    ...(includeCsv ? analysisAggregates.attack_family_distribution : {}),
+  };
+  if (includeLive) {
+    const liveFamilies = Object.keys(detectionCounts.live_attack_family_distribution || {}).length
+      ? detectionCounts.live_attack_family_distribution
+      : liveDetections
+          .filter(item => item.classification === "Attack" && item.attack_family)
+          .reduce((groups, item) => {
+            groups[item.attack_family] = (groups[item.attack_family] || 0) + 1;
+            return groups;
+          }, {});
+    Object.entries(liveFamilies).forEach(([family, count]) => {
+        overviewFamilyDistribution[family] =
+          (overviewFamilyDistribution[family] || 0) + count;
+      });
+  }
+  const overviewFamilies = Object.keys(overviewFamilyDistribution).length;
   const overviewFamilyChart = Object.entries(overviewFamilyDistribution)
     .map(([name, count]) => ({ name, count }))
     .sort((left, right) => right.count - left.count);
-  const overviewLiveAttacks = detections.filter(item =>
-    item.source === "Live Capture" && item.classification === "Attack"
-  ).length;
-  const overviewHistoricalAttacks = detections.filter(item =>
-    item.source === "Historical CSV" && item.classification === "Attack"
-  ).length;
+  const overviewLiveAttacks = liveAttackCount;
+  const overviewHistoricalAttacks = includeCsv ? analysisAggregates.attack_count : 0;
   const latestLiveDetection = [...predictions]
     .map(item => item.timestamp)
     .filter(Boolean)
     .sort()
     .reverse()[0];
-  const overviewActivity = detections.reduce((buckets, item) => {
-    if (!item.timestamp) return buckets;
-    const date = new Date(item.timestamp);
-    if (Number.isNaN(date.getTime())) return buckets;
-    const bucket = new Date(date.getFullYear(), date.getMonth(), date.getDate(), date.getHours()).toISOString();
-    buckets[bucket] = (buckets[bucket] || 0) + 1;
-    return buckets;
-  }, {});
+  const overviewActivity = (detectionCounts.live_hourly_activity || []).reduce(
+    (buckets, item) => {
+      const timestamp = `${item.hour}:00:00+00:00`;
+      buckets[timestamp] = item.count;
+      return buckets;
+    },
+    {}
+  );
+  if (includeCsv) {
+    analysisAggregates.hourly_activity.forEach(item => {
+      const timestamp = `${item.hour}:00:00+00:00`;
+      overviewActivity[timestamp] = (overviewActivity[timestamp] || 0) + item.count;
+    });
+  }
   const overviewActivityChart = Object.entries(overviewActivity)
     .map(([timestamp, count]) => ({
       timestamp,
@@ -314,9 +385,38 @@ async function refreshDashboard() {
 
           <div className="searchbox">
             <Search size={17} />
-            Live network monitoring
+            {dataSource === "Live Monitoring"
+              ? "Live network monitoring"
+              : selectedAnalysis?.filename || "Select a saved CSV analysis"}
           </div>
 
+          <label className="analysis-source-control">
+            <span>Data source</span>
+            <select
+              aria-label="Application data source"
+              value={dataSource}
+              onChange={event => setDataSource(event.target.value)}
+            >
+              <option>Live Monitoring</option>
+              <option>CSV Analysis</option>
+              <option>Combined</option>
+            </select>
+          </label>
+          <label className="analysis-session-control">
+            <span>CSV session</span>
+            <select
+              aria-label="Selected CSV analysis session"
+              value={selectedAnalysisId}
+              onChange={event => selectAnalysis(event.target.value)}
+            >
+              <option value="">No session selected</option>
+              {analyses.map(item => (
+                <option key={item.analysis_id} value={item.analysis_id}>
+                  {item.filename} · {item.status}
+                </option>
+              ))}
+            </select>
+          </label>
           <Bell size={20} />
           <div className="avatar">A</div>
           <b>Admin</b>
@@ -328,6 +428,8 @@ async function refreshDashboard() {
             <GlobalThreatMap />
           ) : active === "CSV Analysis" ? (
             <CsvAnalysis />
+          ) : active === "Analysis History" ? (
+            <AnalysisHistory onViewResults={() => setActive("Overview")} />
           ) : active === "Threat Detection" ? (
             <ThreatDetection />
           ) : active === "Attack Analysis" ? (
@@ -375,9 +477,9 @@ async function refreshDashboard() {
             <Metric
               icon={<Database />}
               label="Total detections"
-              value={detectionCounts.count.toLocaleString()}
+              value={overviewTotal.toLocaleString()}
               color="blue"
-              sub={`${detectionCounts.live_count.toLocaleString()} live · ${detectionCounts.historical_count.toLocaleString()} historical`}
+              sub={`${(includeLive ? detectionCounts.live_count : 0).toLocaleString()} live · ${(includeCsv ? analysisAggregates.total_records : 0).toLocaleString()} historical`}
             />
 
             <Metric

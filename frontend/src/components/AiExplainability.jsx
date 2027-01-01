@@ -16,6 +16,7 @@ import {
   XAxis,
   YAxis
 } from "recharts";
+import { useAnalysisContext } from "../AnalysisContext.jsx";
 
 const EXPLAINABILITY_URL = "http://127.0.0.1:8000/api/explainability";
 const FEATURE_DESCRIPTIONS = {
@@ -41,6 +42,7 @@ function formatNumber(value) {
 }
 
 export default function AiExplainability() {
+  const { dataSource, selectedAnalysis } = useAnalysisContext();
   const [run, setRun] = useState(null);
   const [selectedFeature, setSelectedFeature] = useState("");
   const [range, setRange] = useState("15");
@@ -95,6 +97,28 @@ export default function AiExplainability() {
         </div>
         <span className="xai-run-badge"><i /> NEW EXPERIMENT</span>
       </div>
+
+      {selectedAnalysis && dataSource !== "Live Monitoring" && (
+        <section className="panel xai-selected-analysis">
+          <div className="panel-head">
+            <div><Database /><b>Selected CSV analysis context</b></div>
+            <span className="live"><i /> {dataSource}</span>
+          </div>
+          <p>
+            {selectedAnalysis.filename} · {selectedAnalysis.format || "CSV"} ·
+            {" "}{selectedAnalysis.status}
+          </p>
+          <div className="xai-meta-grid">
+            <div className="xai-meta-item"><small>Processed records</small><strong>{formatNumber(selectedAnalysis.total_records || 0)}</strong><span>From this saved analysis session</span></div>
+            <div className="xai-meta-item"><small>Attack predictions</small><strong>{formatNumber(selectedAnalysis.attack_count || 0)}</strong><span>{selectedAnalysis.attack_percentage || 0}% of processed rows</span></div>
+            <div className="xai-meta-item"><small>Normal predictions</small><strong>{formatNumber(selectedAnalysis.normal_count || 0)}</strong><span>Kept separate from live capture</span></div>
+            <div className="xai-meta-item"><small>Attack families</small><strong>{Object.keys(selectedAnalysis.attack_family_distribution || {}).length}</strong><span>{Object.entries(selectedAnalysis.attack_family_distribution || {}).slice(0, 3).map(([name, count]) => `${name}: ${formatNumber(count)}`).join(" · ") || "No attack families"}</span></div>
+          </div>
+          <p className="xai-method-note">
+            The feature-importance and SHAP results below describe the fitted model experiment; they are not recomputed from this uploaded CSV.
+          </p>
+        </section>
+      )}
 
       <div className="xai-run-title">{run?.experiment || "New Explainability Run – Recalculated on Available Dataset"}</div>
 

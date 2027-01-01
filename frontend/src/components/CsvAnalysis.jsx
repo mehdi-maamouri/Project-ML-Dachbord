@@ -1,4 +1,5 @@
 import { useRef, useState } from "react";
+import { useAnalysisContext } from "../AnalysisContext.jsx";
 import {
   AlertCircle,
   CheckCircle2,
@@ -28,14 +29,33 @@ function formatConfidence(item) {
 export default function CsvAnalysis() {
   const [csvFile, setCsvFile] = useState(null);
   const [busy, setBusy] = useState(false);
-  const [result, setResult] = useState(null);
+  const [localResult, setLocalResult] = useState(null);
   const [progress, setProgress] = useState(null);
   const [error, setError] = useState("");
   const fileInput = useRef(null);
+  const {
+    analyses,
+    selectedAnalysis,
+    selectedAnalysisId,
+    selectAnalysis,
+    refreshAnalyses,
+  } = useAnalysisContext();
+
+  const selectedSession = selectedAnalysis?.analysis_id === selectedAnalysisId
+    ? selectedAnalysis
+    : null;
+  const result = selectedSession?.status === "completed"
+    ? {
+        ...selectedSession.metadata,
+        ...selectedSession,
+        total_rows: selectedSession.total_records,
+      }
+    : localResult;
+  const storedProgress = selectedSession?.metadata?.progress;
+  const visibleProgress = storedProgress || progress;
 
   function selectFile(event) {
     const selected = event.target.files?.[0] || null;
-    setResult(null);
     setProgress(null);
     setError("");
 
@@ -51,7 +71,6 @@ export default function CsvAnalysis() {
 
   function removeFile() {
     setCsvFile(null);
-    setResult(null);
     setProgress(null);
     setError("");
     if (fileInput.current) fileInput.current.value = "";
@@ -65,7 +84,6 @@ export default function CsvAnalysis() {
 
     setBusy(true);
     setError("");
-    setResult(null);
     setProgress(null);
 
     try {
@@ -87,6 +105,8 @@ export default function CsvAnalysis() {
         );
       }
 
+      const analysisId = startData.analysis_id || startData.job_id;
+      if (analysisId) selectAnalysis(analysisId);
       const jobUrl = `${CSV_JOB_URL}/${encodeURIComponent(startData.job_id)}`;
       while (true) {
         await new Promise(resolve => setTimeout(resolve, 750));
@@ -111,7 +131,8 @@ export default function CsvAnalysis() {
           );
         }
         if (data.status === "completed") {
-          setResult(data.result);
+          setLocalResult(data.result);
+          await refreshAnalyses();
           break;
         }
       }
@@ -124,8 +145,8 @@ export default function CsvAnalysis() {
 
   const samplePredictions = result?.sample_predictions || [];
   const familyDistribution = Object.entries(result?.attack_family_distribution || {});
-  const featureProgress = progress?.feature_engineering_progress;
-  const predictionProgress = progress?.prediction_progress;
+  const featureProgress = visibleProgress?.feature_engineering_progress;
+  const predictionProgress = visibleProgress?.prediction_progress;
   const progressTotal = featureProgress?.total;
 
   return (
@@ -214,18 +235,45 @@ export default function CsvAnalysis() {
         </div>
       </section>
 
-      {busy && progress && (
+      <section className="panel csv-session-panel">
+        <div className="panel-head">
+          <div><Database /><b>Saved analysis sessions</b></div>
+          <span>{analyses.length} retained</span>
+        </div>
+        {analyses.length ? (
+          <div className="csv-session-list">
+            {analyses.map(session => (
+              <button
+                type="button"
+                key={session.analysis_id}
+                className={session.analysis_id === selectedAnalysisId ? "csv-session active" : "csv-session"}
+                onClick={() => selectAnalysis(session.analysis_id)}
+              >
+                <strong>{session.filename}</strong>
+                <span>{session.format || "Format pending"} · {session.status}</span>
+                <small>
+                  {session.status === "completed"
+                    ? `${Number(session.total_records).toLocaleString()} records · ${Number(session.attack_count).toLocaleString()} attacks`
+                    : session.updated_at ? new Date(session.updated_at).toLocaleString() : "Processing"}
+                </small>
+              </button>
+            ))}
+          </div>
+        ) : <p className="csv-empty-state">Completed analyses will be saved here.</p>}
+      </section>
+
+      {(busy || ["queued", "running"].includes(selectedSession?.status)) && visibleProgress && (
         <section className="panel csv-progress-panel" aria-live="polite">
           <div className="panel-head">
             <div><LoaderCircle className="csv-spinner" /><b>CSV processing</b></div>
-            <span className="csv-mode-label">{progress.phase?.replaceAll("_", " ")}</span>
+            <span className="csv-mode-label">{visibleProgress.phase?.replaceAll("_", " ") || selectedSession.status}</span>
           </div>
           <div className="csv-progress-body">
             <div className="csv-progress-summary">
               <span>Detected format</span>
-              <strong>{progress.detected_format || "Inspecting header..."}</strong>
+              <strong>{visibleProgress.detected_format || selectedSession?.format || "Inspecting header..."}</strong>
               <span>Original rows read</span>
-              <strong>{(progress.original_row_count ?? 0).toLocaleString()}</strong>
+              <strong>{(visibleProgress.original_row_count ?? 0).toLocaleString()}</strong>
             </div>
             <label>
               <span>Feature engineering / validation</span>

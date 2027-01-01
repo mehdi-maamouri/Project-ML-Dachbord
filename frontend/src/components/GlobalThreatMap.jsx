@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { AlertCircle, Globe2, RefreshCw, Target } from "lucide-react";
 import LeafletThreatMap from "./LeafletThreatMap.jsx";
+import { useAnalysisContext } from "../AnalysisContext.jsx";
 
 const API_BASE = "http://127.0.0.1:8000";
 
@@ -17,6 +18,7 @@ function displayValue(value) {
 }
 
 export default function GlobalThreatMap() {
+  const { dataSource, selectedAnalysisId } = useAnalysisContext();
   const [result, setResult] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -38,9 +40,13 @@ export default function GlobalThreatMap() {
 
     const parameters = new URLSearchParams({
       source,
+      data_source: dataSource,
       classification,
       attack_family: attackFamily,
     });
+    if (selectedAnalysisId && dataSource !== "Live Monitoring") {
+      parameters.set("analysis_id", selectedAnalysisId);
+    }
     if (startTime) parameters.set("start_time", startTime);
     if (endTime) parameters.set("end_time", endTime);
 
@@ -59,7 +65,15 @@ export default function GlobalThreatMap() {
 
   useEffect(() => {
     loadThreatMap();
-  }, [source, classification, attackFamily, startTime, endTime]);
+  }, [
+    source,
+    classification,
+    attackFamily,
+    startTime,
+    endTime,
+    dataSource,
+    selectedAnalysisId,
+  ]);
 
   function resetFilters() {
     setSource("All");

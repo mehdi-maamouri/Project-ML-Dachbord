@@ -10,6 +10,7 @@ import {
   ShieldCheck,
   X
 } from "lucide-react";
+import { useAnalysisContext } from "../AnalysisContext.jsx";
 
 const API_BASE = "http://127.0.0.1:8000";
 const PAGE_SIZE = 15;
@@ -34,13 +35,18 @@ function formatConfidence(value) {
 }
 
 export default function ThreatDetection() {
+  const { dataSource, selectedAnalysis, selectedAnalysisId } = useAnalysisContext();
   const [detections, setDetections] = useState([]);
-  const [counts, setCounts] = useState({ count: 0, live_count: 0, historical_count: 0 });
+  const [counts, setCounts] = useState({
+    count: 0,
+    live_count: 0,
+    historical_count: 0,
+    attack_count: 0,
+  });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [search, setSearch] = useState("");
   const [classification, setClassification] = useState("All");
-  const [source, setSource] = useState("All");
   const [attackFamily, setAttackFamily] = useState("All");
   const [sortKey, setSortKey] = useState("timestamp");
   const [sortDirection, setSortDirection] = useState("desc");
@@ -49,7 +55,18 @@ export default function ThreatDetection() {
 
   async function loadDetections() {
     try {
-      const response = await fetch(`${API_BASE}/api/detections?limit=1000`);
+      const parameters = new URLSearchParams({
+        page: String(page),
+        page_size: String(PAGE_SIZE),
+        data_source: dataSource,
+        classification,
+        attack_family: attackFamily,
+        search,
+      });
+      if (selectedAnalysisId && dataSource !== "Live Monitoring") {
+        parameters.set("analysis_id", selectedAnalysisId);
+      }
+      const response = await fetch(`${API_BASE}/api/detections?${parameters}`);
       const data = await response.json().catch(() => ({}));
 
       if (!response.ok) {
@@ -60,7 +77,8 @@ export default function ThreatDetection() {
       setCounts({
         count: data.count ?? 0,
         live_count: data.live_count ?? 0,
-        historical_count: data.historical_count ?? 0
+        historical_count: data.historical_count ?? 0,
+        attack_count: data.attack_count ?? 0,
       });
       setError("");
     } catch (requestError) {
@@ -74,11 +92,21 @@ export default function ThreatDetection() {
     loadDetections();
     const timer = setInterval(loadDetections, 2000);
     return () => clearInterval(timer);
-  }, []);
+  }, [
+    page,
+    classification,
+    attackFamily,
+    search,
+    dataSource,
+    selectedAnalysisId,
+  ]);
 
   const families = useMemo(() => {
-    return [...new Set(detections.map(item => item.attack_family).filter(Boolean))].sort();
-  }, [detections]);
+    return [...new Set([
+      ...Object.keys(selectedAnalysis?.attack_family_distribution || {}),
+      ...detections.map(item => item.attack_family).filter(Boolean),
+    ])].sort();
+  }, [detections, selectedAnalysis]);
 
   const filtered = useMemo(() => {
     const query = search.trim().toLowerCase();
@@ -99,7 +127,6 @@ export default function ThreatDetection() {
 
       return (!query || searchable.includes(query))
         && (classification === "All" || item.classification === classification)
-        && (source === "All" || item.source === source)
         && (attackFamily === "All" || item.attack_family === attackFamily);
     });
 
@@ -116,13 +143,18 @@ export default function ThreatDetection() {
 
       return sortDirection === "asc" ? comparison : -comparison;
     });
-  }, [detections, search, classification, source, attackFamily, sortKey, sortDirection]);
+  }, [detections, search, classification, attackFamily, sortKey, sortDirection]);
 
-  useEffect(() => setPage(1), [search, classification, source, attackFamily]);
+  useEffect(() => setPage(1), [search, classification, attackFamily]);
 
-  const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const pageCount = Math.max(1, Math.ceil(counts.count / PAGE_SIZE));
   const safePage = Math.min(page, pageCount);
-  const paged = filtered.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
+  const paged = filtered;
+  const attackMetric = classification === "Attack"
+    ? counts.count
+    : classification === "Normal"
+      ? 0
+      : counts.attack_count;
 
   function changeSort(key) {
     if (sortKey === key) {
@@ -147,7 +179,7 @@ export default function ThreatDetection() {
         <div className="globe-icon"><ShieldCheck size={38} /></div>
         <div>
           <h1>Threat Detection</h1>
-          <p>Unified detections from live capture and historical CSV analysis.</p>
+          <p>{dataSource} detections{selectedAnalysis?.filename ? ` · ${selectedAnalysis.filename}` : ""}.</p>
         </div>
         <button type="button" className="range" onClick={loadDetections} disabled={loading}>
           <RefreshCw size={15} className={loading ? "threat-spinner" : ""} /> Refresh
@@ -158,7 +190,7 @@ export default function ThreatDetection() {
         <div className="capture-stat"><small>Total detections</small><strong>{counts.count.toLocaleString()}</strong></div>
         <div className="capture-stat"><small>Live capture</small><strong>{counts.live_count.toLocaleString()}</strong></div>
         <div className="capture-stat"><small>Historical CSV</small><strong>{counts.historical_count.toLocaleString()}</strong></div>
-        <div className="capture-stat"><small>Attacks</small><strong className="threat-attack-value">{detections.filter(item => item.classification === "Attack").length.toLocaleString()}</strong></div>
+        <div className="capture-stat"><small>Attacks</small><strong className="threat-attack-value">{attackMetric.toLocaleString()}</strong></div>
       </div>
 
       {error && (
@@ -187,13 +219,6 @@ export default function ThreatDetection() {
             <span>Classification</span>
             <select value={classification} onChange={event => setClassification(event.target.value)}>
               <option>All</option><option>Attack</option><option>Normal</option>
-            </select>
-          </label>
-
-          <label className="threat-filter">
-            <span>Source</span>
-            <select value={source} onChange={event => setSource(event.target.value)}>
-              <option>All</option><option>Live Capture</option><option>Historical CSV</option>
             </select>
           </label>
 
@@ -245,7 +270,7 @@ export default function ThreatDetection() {
         </div>
 
         <div className="threat-pagination">
-          <span>{filtered.length ? `${(safePage - 1) * PAGE_SIZE + 1}-${Math.min(safePage * PAGE_SIZE, filtered.length)} of ${filtered.length}` : "0 records"}</span>
+          <span>{counts.count ? `${(safePage - 1) * PAGE_SIZE + 1}-${Math.min(safePage * PAGE_SIZE, counts.count)} of ${counts.count}` : "0 records"}</span>
           <div>
             <button type="button" onClick={() => setPage(current => Math.max(1, current - 1))} disabled={safePage <= 1} aria-label="Previous page"><ChevronLeft size={16} /></button>
             <span>Page {safePage} of {pageCount}</span>

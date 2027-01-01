@@ -248,6 +248,49 @@ def test_threat_map_separates_live_and_historical_source_records():
         main.historical_detections = previous_historical
 
 
+def test_threat_map_pages_live_records_for_explicit_data_source():
+    previous_live = main.live_pipeline
+
+    class MockLivePipeline:
+        def get_predictions(self, max_batches=100):
+            return [{
+                "predictions": [{
+                    "classification": "Attack",
+                    "attack_family": "dos",
+                    "confidence": 0.95,
+                    "attack_probability": 0.95,
+                    "family_confidence": 0.80,
+                }],
+                "flows": pd.DataFrame([{
+                    "Date first seen": pd.Timestamp("2026-12-29T20:00:00Z"),
+                    "Src IP Addr": "8.8.8.8",
+                    "Dst IP Addr": "1.1.1.1",
+                    "Src Pt": 12345,
+                    "Dst Pt": 443,
+                    "Proto": "TCP",
+                }]),
+            }]
+
+    main.live_pipeline = MockLivePipeline()
+    try:
+        with patch("main.geolocate_ip", return_value={
+            "ip": "8.8.8.8",
+            "status": "geolocated",
+            "latitude": 37.3393939,
+            "longitude": -121.8949553,
+        }):
+            response = client.get(
+                "/api/threat-map",
+                params={"data_source": "Live Monitoring"},
+            )
+
+        assert response.status_code == 200
+        assert response.json()["filtered_record_count"] == 1
+        assert response.json()["markers"][0]["attack_count"] == 1
+    finally:
+        main.live_pipeline = previous_live
+
+
 def test_threat_map_empty_history_has_distinct_empty_counts():
     previous_live = main.live_pipeline
     previous_historical = main.historical_detections

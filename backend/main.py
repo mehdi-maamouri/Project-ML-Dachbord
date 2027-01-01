@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 from collections import Counter
@@ -42,6 +42,7 @@ from csv_upload_processing import (
     LABEL_COLUMNS,
     detect_csv_format,
 )
+from csv_analysis_store import CsvAnalysisStore
 
 
 # ============================================================
@@ -68,6 +69,10 @@ SAMPLE_LIMIT = 20
 CATEGORICAL_COLUMNS = ["Proto", "Flags"]
 CSV_JOB_ROOT = Path(tempfile.gettempdir()) / "cybershield-csv-jobs"
 CSV_JOB_ROOT.mkdir(parents=True, exist_ok=True)
+CSV_ANALYSIS_DB = Path(
+    os.getenv("CYBERSHIELD_CSV_DB", BASE / "csv_analysis.sqlite3")
+)
+csv_analysis_store = CsvAnalysisStore(CSV_ANALYSIS_DB)
 csv_jobs = {}
 csv_job_tasks = set()
 csv_jobs_lock = threading.RLock()
@@ -104,6 +109,7 @@ class TrafficFlow(BaseModel):
 class ReportConfig(BaseModel):
     report_type: str
     source: str = "All"
+    analysis_id: str | None = None
     start_time: str | None = None
     end_time: str | None = None
     attack_family: str = "All"
@@ -528,6 +534,7 @@ def _csv_job_progress(job_id, values):
         job = csv_jobs.get(job_id)
         if job is not None:
             job.update(copy.deepcopy(values))
+    csv_analysis_store.update_progress(job_id, values)
 
 
 def _prepare_csv_model_features(frame, columns, invalid_reasons):
@@ -581,7 +588,13 @@ def _csv_label_distribution(counter):
     return dict(sorted(counter.items()))
 
 
-def _run_csv_analysis(csv_path, filename, model_bundle, progress=None):
+def _run_csv_analysis(
+    csv_path,
+    filename,
+    model_bundle,
+    progress=None,
+    detection_sink=None,
+):
     started_at = time.perf_counter()
     columns = model_bundle["columns"]
 
@@ -729,6 +742,7 @@ def _run_csv_analysis(csv_path, filename, model_bundle, progress=None):
 
         results = predict_dataframe(model_features, model_bundle)
         anomaly_records = get_isolation_detector().score_dataframe(model_features)
+        batch_detections = []
 
         for position, result in enumerate(results):
             total_predictions += 1
@@ -747,43 +761,49 @@ def _run_csv_analysis(csv_path, filename, model_bundle, progress=None):
                     **result,
                 })
 
-            if len(detections) < HISTORICAL_DETECTION_LIMIT:
-                def metadata_value(field):
-                    raw_metadata_columns = {
-                        "timestamp": "Date first seen",
-                        "source_ip": "Src IP Addr",
-                        "destination_ip": "Dst IP Addr",
-                        "source_port": "Src Pt",
-                        "destination_port": "Dst Pt",
-                        "protocol": "Proto",
-                    }
-                    column = (
-                        raw_metadata_columns[field]
-                        if input_format == "raw_cidds"
-                        else available_metadata[field]
-                    )
-                    if column is None or column not in metadata.columns:
-                        return None
-                    return _live_json_value(metadata.iloc[position][column])
+            def metadata_value(field):
+                raw_metadata_columns = {
+                    "timestamp": "Date first seen",
+                    "source_ip": "Src IP Addr",
+                    "destination_ip": "Dst IP Addr",
+                    "source_port": "Src Pt",
+                    "destination_port": "Dst Pt",
+                    "protocol": "Proto",
+                }
+                column = (
+                    raw_metadata_columns[field]
+                    if input_format == "raw_cidds"
+                    else available_metadata[field]
+                )
+                if column is None or column not in metadata.columns:
+                    return None
+                return _live_json_value(metadata.iloc[position][column])
 
-                detections.append({
-                    "id": f"csv-{total_predictions}",
-                    "timestamp": metadata_value("timestamp"),
-                    "source": "Historical CSV",
-                    "source_ip": metadata_value("source_ip"),
-                    "destination_ip": metadata_value("destination_ip"),
-                    "source_port": metadata_value("source_port"),
-                    "destination_port": metadata_value("destination_port"),
-                    "protocol": metadata_value("protocol"),
-                    "classification": result["classification"],
-                    "attack_family": result["attack_family"],
-                    "confidence": result["confidence"],
-                    "attack_probability": result["attack_probability"],
-                    "family_confidence": result["family_confidence"],
-                    "filename": filename,
-                    "row": source_row,
-                    **anomaly_records[position],
-                })
+            detection = {
+                "id": f"csv-{total_predictions}",
+                "timestamp": metadata_value("timestamp"),
+                "source": "Historical CSV",
+                "source_ip": metadata_value("source_ip"),
+                "destination_ip": metadata_value("destination_ip"),
+                "source_port": metadata_value("source_port"),
+                "destination_port": metadata_value("destination_port"),
+                "protocol": metadata_value("protocol"),
+                "classification": result["classification"],
+                "attack_family": result["attack_family"],
+                "confidence": result["confidence"],
+                "attack_probability": result["attack_probability"],
+                "family_confidence": result["family_confidence"],
+                "filename": filename,
+                "row": source_row,
+                **anomaly_records[position],
+            }
+            if detection_sink is not None:
+                batch_detections.append(detection)
+            if len(detections) < HISTORICAL_DETECTION_LIMIT:
+                detections.append(detection)
+
+        if detection_sink is not None:
+            detection_sink(batch_detections)
 
         progress_snapshot("prediction")
 
@@ -926,8 +946,8 @@ def _run_csv_analysis(csv_path, filename, model_bundle, progress=None):
         "processing_seconds": round(time.perf_counter() - started_at, 3),
     }
     publish(
-        status="completed",
-        phase="completed",
+        status="running",
+        phase="persisting",
         detected_format=display_format,
         original_row_count=original_row_count,
         feature_engineering_progress={
@@ -953,7 +973,13 @@ def _run_csv_analysis(csv_path, filename, model_bundle, progress=None):
     return result, detections
 
 
-def _run_and_publish_csv(csv_path, filename, model_bundle, progress=None):
+def _run_and_publish_csv(
+    csv_path,
+    filename,
+    model_bundle,
+    progress=None,
+    analysis_id=None,
+):
     global historical_detections
     with csv_prediction_lock:
         result, detections = _run_csv_analysis(
@@ -961,8 +987,19 @@ def _run_and_publish_csv(csv_path, filename, model_bundle, progress=None):
             filename,
             model_bundle,
             progress,
+            (
+                lambda records: csv_analysis_store.insert_detections(
+                    analysis_id,
+                    records,
+                )
+                if analysis_id
+                else None
+            ),
         )
         historical_detections = detections
+        if analysis_id:
+            result["analysis_id"] = analysis_id
+            csv_analysis_store.complete(analysis_id, result)
     return result
 
 
@@ -994,7 +1031,9 @@ async def _execute_csv_job(job_id, csv_path, filename, directory, model_bundle):
             filename,
             model_bundle,
             lambda values: _csv_job_progress(job_id, values),
+            job_id,
         )
+        result["analysis_id"] = job_id
         _csv_job_progress(job_id, {
             "status": "completed",
             "phase": "completed",
@@ -1006,12 +1045,14 @@ async def _execute_csv_job(job_id, csv_path, filename, directory, model_bundle):
             "phase": "failed",
             "error": exc.detail,
         })
+        csv_analysis_store.fail(job_id, exc.detail)
     except Exception as exc:
         _csv_job_progress(job_id, {
             "status": "failed",
             "phase": "failed",
             "error": f"CSV prediction failed: {exc}",
         })
+        csv_analysis_store.fail(job_id, f"CSV prediction failed: {exc}")
     finally:
         try:
             shutil.rmtree(directory)
@@ -1038,17 +1079,25 @@ async def predict_csv(file: UploadFile = File(...)):
 
     directory = Path(tempfile.mkdtemp(prefix="csv-", dir=CSV_JOB_ROOT))
     csv_path = directory / "upload.csv"
+    analysis_id = uuid.uuid4().hex
     try:
         await _save_csv_upload(file, csv_path)
+        csv_analysis_store.create(analysis_id, file.filename)
         return await asyncio.to_thread(
             _run_and_publish_csv,
             csv_path,
             file.filename,
             model_bundle,
+            None,
+            analysis_id,
         )
-    except HTTPException:
+    except HTTPException as exc:
+        if csv_analysis_store.get(analysis_id) is not None:
+            csv_analysis_store.fail(analysis_id, exc.detail)
         raise
     except Exception as exc:
+        if csv_analysis_store.get(analysis_id) is not None:
+            csv_analysis_store.fail(analysis_id, f"CSV prediction failed: {exc}")
         raise HTTPException(
             status_code=500,
             detail=f"CSV prediction failed: {exc}",
@@ -1086,8 +1135,26 @@ async def start_csv_prediction_job(file: UploadFile = File(...)):
     finally:
         await file.close()
 
+    try:
+        csv_analysis_store.create(job_id, file.filename)
+    except Exception as exc:
+        try:
+            shutil.rmtree(directory)
+        except OSError as cleanup_error:
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    "Could not create persistent CSV analysis session and "
+                    f"temporary upload cleanup failed: {cleanup_error}"
+                ),
+            ) from exc
+        raise HTTPException(
+            status_code=500,
+            detail=f"Could not create persistent CSV analysis session: {exc}",
+        ) from exc
     job = {
         "job_id": job_id,
+        "analysis_id": job_id,
         "status": "queued",
         "phase": "queued",
         "detected_format": None,
@@ -1127,15 +1194,136 @@ async def start_csv_prediction_job(file: UploadFile = File(...)):
     )
     csv_job_tasks.add(task)
     task.add_done_callback(csv_job_tasks.discard)
-    return {"job_id": job_id, "status": "queued"}
+    return {
+        "job_id": job_id,
+        "analysis_id": job_id,
+        "status": "queued",
+    }
 
 
 @app.get("/api/predict/csv/jobs/{job_id}")
 def get_csv_prediction_job(job_id: str):
     job = _csv_job_snapshot(job_id)
     if job is None:
+        job = csv_analysis_store.job_snapshot(job_id)
+    if job is None:
         raise HTTPException(status_code=404, detail="CSV prediction job not found.")
     return job
+
+
+@app.get("/api/csv/analyses")
+def list_csv_analyses(
+    page: int = 1,
+    page_size: int | None = None,
+    limit: int | None = None,
+    search: str | None = None,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    status: str | None = None,
+):
+    page_size = page_size if page_size is not None else (limit or 100)
+    if page < 1 or page_size < 1 or page_size > 500:
+        raise HTTPException(
+            status_code=400,
+            detail="Page must be positive and page_size must be between 1 and 500.",
+        )
+    if status and status not in {
+        "All", "queued", "running", "processing", "completed", "failed",
+    }:
+        raise HTTPException(status_code=400, detail="Invalid analysis status.")
+    if start_date and end_date and start_date > end_date:
+        raise HTTPException(
+            status_code=400,
+            detail="start_date must be on or before end_date.",
+        )
+    return csv_analysis_store.history(
+        page=page,
+        page_size=page_size,
+        search=search,
+        start_date=start_date.isoformat() if start_date else None,
+        end_date=end_date.isoformat() if end_date else None,
+        status=status,
+    )
+
+
+@app.get("/api/csv/analyses/{analysis_id}")
+def get_csv_analysis(analysis_id: str):
+    analysis = csv_analysis_store.get(analysis_id)
+    if analysis is None:
+        raise HTTPException(status_code=404, detail="CSV analysis session not found.")
+    return analysis
+
+
+@app.delete("/api/csv/analyses/{analysis_id}")
+def delete_csv_analysis(analysis_id: str):
+    result = csv_analysis_store.delete(analysis_id)
+    if result == "not_found":
+        raise HTTPException(status_code=404, detail="CSV analysis session not found.")
+    if result == "processing":
+        raise HTTPException(
+            status_code=409,
+            detail="An active CSV analysis cannot be deleted.",
+        )
+    return {"deleted": True, "analysis_id": analysis_id}
+
+
+@app.get("/api/csv/analyses/{analysis_id}/detections")
+def get_csv_analysis_detections(
+    analysis_id: str,
+    page: int = 1,
+    page_size: int = 100,
+    classification: str | None = None,
+    attack_family: str | None = None,
+    protocol: str | None = None,
+    search: str | None = None,
+    start_time: str | None = None,
+    end_time: str | None = None,
+    anomaly_status: str | None = None,
+):
+    if csv_analysis_store.get(analysis_id) is None:
+        raise HTTPException(status_code=404, detail="CSV analysis session not found.")
+    if page < 1 or page_size < 1 or page_size > 500:
+        raise HTTPException(
+            status_code=400,
+            detail="Page must be positive and page_size must be between 1 and 500.",
+        )
+    return csv_analysis_store.detections(
+        analysis_id,
+        page=page,
+        page_size=page_size,
+        classification=classification,
+        attack_family=attack_family,
+        protocol=protocol,
+        search=search,
+        start_time=start_time,
+        end_time=end_time,
+        anomaly_status=anomaly_status,
+    )
+
+
+@app.get("/api/csv/analyses/{analysis_id}/aggregates")
+def get_csv_analysis_aggregates(
+    analysis_id: str,
+    classification: str | None = None,
+    attack_family: str | None = None,
+    protocol: str | None = None,
+    search: str | None = None,
+    start_time: str | None = None,
+    end_time: str | None = None,
+    anomaly_status: str | None = None,
+):
+    if csv_analysis_store.get(analysis_id) is None:
+        raise HTTPException(status_code=404, detail="CSV analysis session not found.")
+    return csv_analysis_store.aggregates(
+        analysis_id,
+        classification=classification,
+        attack_family=attack_family,
+        protocol=protocol,
+        search=search,
+        start_time=start_time,
+        end_time=end_time,
+        anomaly_status=anomaly_status,
+    )
 
 # ============================================================
 # LIVE CAPTURE API
@@ -1317,7 +1505,163 @@ def get_live_predictions(limit: int = 100):
 
 
 @app.get("/api/detections")
-def get_detections(limit: int = 20000):
+def get_detections(
+    limit: int = 20000,
+    analysis_id: str | None = None,
+    data_source: str | None = None,
+    page: int = 1,
+    page_size: int | None = None,
+    classification: str = "All",
+    attack_family: str = "All",
+    search: str | None = None,
+):
+    if data_source is not None and data_source not in {
+        "Live Monitoring",
+        "CSV Analysis",
+        "Combined",
+    }:
+        raise HTTPException(status_code=400, detail="Invalid data source.")
+    if page_size is not None:
+        if page < 1 or page_size < 1 or page_size > 500:
+            raise HTTPException(
+                status_code=400,
+                detail="Page must be positive and page_size must be between 1 and 500.",
+            )
+        if classification not in {"All", "Attack", "Normal"}:
+            raise HTTPException(status_code=400, detail="Invalid classification filter.")
+
+        live_output = []
+        if data_source != "CSV Analysis" and live_pipeline is not None:
+            live_limit = 20_000
+            for batch in live_pipeline.get_predictions(max_batches=live_limit):
+                predictions = batch["predictions"]
+                flows = batch["flows"]
+                anomalies = batch.get("anomalies")
+                for index, prediction in enumerate(predictions):
+                    flow = flows.iloc[index]
+                    live_output.append({
+                        "id": f"live-{len(live_output)}-{_live_json_value(flow['Date first seen'])}",
+                        "timestamp": _live_json_value(flow["Date first seen"]),
+                        "source": "Live Capture",
+                        "source_ip": _live_json_value(flow["Src IP Addr"]),
+                        "destination_ip": _live_json_value(flow["Dst IP Addr"]),
+                        "source_port": _live_json_value(flow["Src Pt"]),
+                        "destination_port": _live_json_value(flow["Dst Pt"]),
+                        "protocol": _live_json_value(flow["Proto"]),
+                        "classification": prediction["classification"],
+                        "attack_family": prediction["attack_family"],
+                        "confidence": prediction["confidence"],
+                        "attack_probability": prediction["attack_probability"],
+                        "family_confidence": prediction["family_confidence"],
+                        **(
+                            anomalies[index]
+                            if anomalies is not None and index < len(anomalies)
+                            else {}
+                        ),
+                    })
+
+        def matches(record):
+            return (
+                (classification == "All"
+                 or record.get("classification") == classification)
+                and (attack_family == "All"
+                     or record.get("attack_family") == attack_family)
+                and (
+                    not search
+                    or search.lower() in " ".join(
+                        str(record.get(field) or "")
+                        for field in ("source_ip", "destination_ip", "protocol")
+                    ).lower()
+                )
+            )
+
+        live_output = [item for item in live_output if matches(item)]
+        live_attack_count = sum(
+            item.get("classification") == "Attack" for item in live_output
+        )
+        live_normal_count = sum(
+            item.get("classification") == "Normal" for item in live_output
+        )
+        live_families = Counter(
+            item["attack_family"]
+            for item in live_output
+            if item.get("classification") == "Attack" and item.get("attack_family")
+        )
+        live_hours = Counter()
+        for item in live_output:
+            timestamp = pd.to_datetime(item.get("timestamp"), utc=True, errors="coerce")
+            if not pd.isna(timestamp):
+                live_hours[timestamp.strftime("%Y-%m-%dT%H")] += 1
+
+        csv_total = 0
+        csv_output = []
+        csv_aggregates = None
+        if data_source != "Live Monitoring" and analysis_id:
+            session = csv_analysis_store.get(analysis_id)
+            if session is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail="CSV analysis session not found.",
+                )
+            csv_page = csv_analysis_store.detections(
+                analysis_id,
+                page=page if data_source == "CSV Analysis" else 1,
+                page_size=(
+                    page_size
+                    if data_source == "CSV Analysis"
+                    else page * page_size
+                ),
+                classification=classification,
+                attack_family=attack_family,
+                search=search,
+            )
+            csv_total = csv_page["total"]
+            csv_output = csv_page["detections"]
+            csv_aggregates = csv_analysis_store.aggregates(
+                analysis_id,
+                classification=classification,
+                attack_family=attack_family,
+                search=search,
+            )
+
+        combined = live_output + csv_output
+        combined.sort(
+            key=lambda item: str(item.get("timestamp") or ""),
+            reverse=True,
+        )
+        total = len(live_output) + csv_total
+        family_distribution = Counter(live_families)
+        if csv_aggregates is not None:
+            family_distribution.update(
+                csv_aggregates["attack_family_distribution"]
+            )
+        offset = (page - 1) * page_size
+        if data_source == "CSV Analysis":
+            combined = csv_output
+            offset = 0
+        return {
+            "count": total,
+            "live_count": len(live_output),
+            "historical_count": csv_total,
+            "live_attack_count": live_attack_count,
+            "live_normal_count": live_normal_count,
+            "attack_count": live_attack_count + (
+                csv_aggregates["attack_count"] if csv_aggregates else 0
+            ),
+            "normal_count": live_normal_count + (
+                csv_aggregates["normal_count"] if csv_aggregates else 0
+            ),
+            "attack_family_distribution": dict(family_distribution),
+            "live_attack_family_distribution": dict(live_families),
+            "live_hourly_activity": [
+                {"hour": hour, "count": count}
+                for hour, count in sorted(live_hours.items())
+            ],
+            "page": page,
+            "page_size": page_size,
+            "detections": combined[offset:offset + page_size],
+        }
+
     if limit < 1 or limit > 20000:
         raise HTTPException(
             status_code=400,
@@ -1443,7 +1787,10 @@ def _parse_report_time(value):
 
 
 def _filter_report_records(records, config):
-    source = config.source
+    source = {
+        "CSV Analysis": "Historical CSV",
+        "Live Monitoring": "Live Capture",
+    }.get(config.source, config.source)
     attack_family = config.attack_family
     anomaly_status = config.anomaly_status
     start = _parse_report_time(config.start_time)
@@ -1451,7 +1798,7 @@ def _filter_report_records(records, config):
 
     filtered = []
     for item in records:
-        if source != "All" and item.get("source") != source:
+        if source not in {"All", "Combined"} and item.get("source") != source:
             continue
         if attack_family != "All" and item.get("attack_family") != attack_family:
             continue
@@ -1484,6 +1831,24 @@ def _count_values(records, field):
     return dict(counts)
 
 
+def _all_live_detection_records():
+    page_size = 500
+    first = get_detections(
+        page=1,
+        page_size=page_size,
+        data_source="Live Monitoring",
+    )
+    records = list(first["detections"])
+    page_count = math.ceil(first["count"] / page_size)
+    for page in range(2, page_count + 1):
+        records.extend(get_detections(
+            page=page,
+            page_size=page_size,
+            data_source="Live Monitoring",
+        )["detections"])
+    return records
+
+
 def _collect_report_data(config):
     if config.report_type not in REPORT_TYPES:
         raise HTTPException(status_code=400, detail="Unsupported report type.")
@@ -1499,6 +1864,123 @@ def _collect_report_data(config):
         "records": [],
         "statistics": {},
     }
+
+    session_report_types = {
+        "Security Overview Report",
+        "Attack Detection Report",
+        "Attack Family Analysis Report",
+        "Anomaly Detection Report",
+        "Network Monitoring Report",
+    }
+    if (
+        config.analysis_id
+        and config.source in {"CSV Analysis", "Combined"}
+        and config.report_type in session_report_types
+    ):
+        session = csv_analysis_store.get(config.analysis_id)
+        if session is None:
+            raise HTTPException(
+                status_code=404,
+                detail="CSV analysis session not found.",
+            )
+        filters = {
+            "attack_family": config.attack_family,
+            "start_time": config.start_time,
+            "end_time": config.end_time,
+        }
+        if config.report_type == "Attack Detection Report":
+            filters["classification"] = "Attack"
+        elif config.report_type == "Attack Family Analysis Report":
+            filters["classification"] = "Attack"
+        elif config.report_type == "Anomaly Detection Report":
+            filters["anomaly_status"] = (
+                None
+                if config.anomaly_status == "All"
+                else config.anomaly_status
+            )
+        aggregates = csv_analysis_store.aggregates(
+            config.analysis_id,
+            **filters,
+        )
+        csv_records = csv_analysis_store.detections(
+            config.analysis_id,
+            page=1,
+            page_size=100,
+            **filters,
+        )["detections"]
+        records = list(csv_records)
+        total_records = aggregates["total_records"]
+        attacks = aggregates["attack_count"]
+        normals = aggregates["normal_count"]
+        families = aggregates["attack_family_distribution"]
+        if config.source == "Combined":
+            live_records = _all_live_detection_records()
+            live_records = _filter_report_records(
+                live_records,
+                config.model_copy(update={"source": "Live Monitoring"}),
+            )
+            if config.report_type == "Attack Detection Report":
+                live_records = [
+                    item for item in live_records
+                    if item.get("classification") == "Attack"
+                ]
+            elif config.report_type == "Attack Family Analysis Report":
+                live_records = [
+                    item for item in live_records
+                    if item.get("classification") == "Attack"
+                    and item.get("attack_family")
+                ]
+            records.extend(live_records)
+            total_records += len(live_records)
+            attacks += sum(
+                item.get("classification") == "Attack" for item in live_records
+            )
+            normals += sum(
+                item.get("classification") == "Normal" for item in live_records
+            )
+            for family, count in _count_values(
+                [
+                    item for item in live_records
+                    if item.get("classification") == "Attack"
+                ],
+                "attack_family",
+            ).items():
+                families[family] = families.get(family, 0) + count
+        if config.report_type == "Attack Detection Report":
+            records = [
+                item for item in records
+                if item.get("classification") == "Attack"
+            ]
+        elif config.report_type == "Attack Family Analysis Report":
+            records = [
+                item for item in records
+                if item.get("classification") == "Attack"
+                and item.get("attack_family")
+            ]
+        elif config.report_type == "Anomaly Detection Report":
+            records = [
+                item for item in records
+                if config.anomaly_status == "All"
+                or item.get("anomaly_status") == config.anomaly_status
+            ]
+        payload["source"] = config.source
+        payload["analysis_id"] = config.analysis_id
+        payload["analysis_filename"] = session["filename"]
+        payload["records"] = records[:500]
+        payload["statistics"] = {
+            "total_records": total_records,
+            "attacks": attacks,
+            "normal": normals,
+            "attack_percentage": round(
+                attacks / total_records * 100,
+                2,
+            ) if total_records else 0.0,
+            "attack_families": families,
+            "anomalous": aggregates["anomalous_count"],
+        }
+        if config.report_type == "Network Monitoring Report":
+            payload["live_status"] = live_capture_status()
+        return payload
 
     if config.report_type in {
         "Security Overview Report",
@@ -1711,7 +2193,6 @@ def export_report(config: ReportExportConfig):
     generated = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
 
     if config.format.lower() == "csv":
-        content = _csv_bytes(payload)
         filename = f"cybershield-{safe_name}-{generated}.csv"
         report_history.insert(0, {
             "name": filename,
@@ -1721,6 +2202,23 @@ def export_report(config: ReportExportConfig):
             "export_format": "CSV",
         })
         del report_history[REPORT_HISTORY_LIMIT:]
+        if (
+            config.analysis_id
+            and config.source in {"CSV Analysis", "Combined"}
+            and config.report_type in {
+                "Security Overview Report",
+                "Attack Detection Report",
+                "Attack Family Analysis Report",
+                "Anomaly Detection Report",
+                "Network Monitoring Report",
+            }
+        ):
+            return StreamingResponse(
+                _csv_analysis_report_chunks(config),
+                media_type="text/csv",
+                headers={"Content-Disposition": f"attachment; filename={filename}"},
+            )
+        content = _csv_bytes(payload)
         return StreamingResponse(io.BytesIO(content), media_type="text/csv", headers={"Content-Disposition": f"attachment; filename={filename}"})
 
     if config.format.lower() == "pdf":
@@ -1741,9 +2239,235 @@ def export_report(config: ReportExportConfig):
     raise HTTPException(status_code=400, detail="Supported export formats are CSV and PDF.")
 
 
+def _csv_analysis_report_chunks(config):
+    filters = {
+        "attack_family": config.attack_family,
+        "start_time": config.start_time,
+        "end_time": config.end_time,
+    }
+    if config.report_type in {
+        "Attack Detection Report",
+        "Attack Family Analysis Report",
+    }:
+        filters["classification"] = "Attack"
+    if config.report_type == "Anomaly Detection Report":
+        filters["anomaly_status"] = (
+            None if config.anomaly_status == "All" else config.anomaly_status
+        )
+
+    sample = csv_analysis_store.detections(
+        config.analysis_id,
+        page=1,
+        page_size=1,
+        **filters,
+    )["detections"]
+    fieldnames = sorted(sample[0]) if sample else [
+        "timestamp",
+        "source",
+        "source_ip",
+        "destination_ip",
+        "classification",
+        "attack_family",
+        "confidence",
+    ]
+    output = io.StringIO(newline="")
+    writer = csv.DictWriter(output, fieldnames=fieldnames, extrasaction="ignore")
+    writer.writeheader()
+    yield output.getvalue()
+    output.seek(0)
+    output.truncate(0)
+
+    page = 1
+    while True:
+        batch = csv_analysis_store.detections(
+            config.analysis_id,
+            page=page,
+            page_size=500,
+            **filters,
+        )["detections"]
+        if not batch:
+            break
+        if config.report_type == "Attack Family Analysis Report":
+            batch = [item for item in batch if item.get("attack_family")]
+        if config.report_type == "Anomaly Detection Report":
+            batch = [
+                item for item in batch
+                if config.anomaly_status == "All"
+                or item.get("anomaly_status") == config.anomaly_status
+            ]
+        writer.writerows(batch)
+        yield output.getvalue()
+        output.seek(0)
+        output.truncate(0)
+        page += 1
+
+    if config.source == "Combined":
+        live_records = _filter_report_records(
+            _all_live_detection_records(),
+            config,
+        )
+        if config.report_type == "Attack Detection Report":
+            live_records = [
+                item for item in live_records
+                if item.get("classification") == "Attack"
+            ]
+        elif config.report_type == "Attack Family Analysis Report":
+            live_records = [
+                item for item in live_records
+                if item.get("classification") == "Attack"
+                and item.get("attack_family")
+            ]
+        elif config.report_type == "Anomaly Detection Report":
+            live_records = [
+                item for item in live_records
+                if config.anomaly_status == "All"
+                or item.get("anomaly_status") == config.anomaly_status
+            ]
+        for start in range(0, len(live_records), 500):
+            writer.writerows(live_records[start:start + 500])
+            yield output.getvalue()
+            output.seek(0)
+            output.truncate(0)
+
+
 @app.get("/api/reports/history")
 def report_history_endpoint():
     return {"count": len(report_history), "reports": report_history}
+
+
+def _csv_threat_map(analysis_id, classification, attack_family, start_time, end_time):
+    session = csv_analysis_store.get(analysis_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="CSV analysis session not found.")
+    if session["status"] != "completed":
+        return {
+            "provider": PROVIDER,
+            "provider_docs": PROVIDER_DOCS,
+            "accuracy_notice": "Coordinates are IP registration/network estimates.",
+            "filtered_record_count": session["total_records"],
+            "eligible_public_ip_count": 0,
+            "excluded_ip_count": 0,
+            "invalid_ip_count": 0,
+            "failed_geolocation_count": 0,
+            "marker_count": 0,
+            "connection_count": 0,
+            "markers": [],
+            "connections": [],
+        }
+
+    candidates = csv_analysis_store.map_candidates(
+        analysis_id,
+        classification=classification,
+        attack_family=attack_family,
+        start_time=start_time,
+        end_time=end_time,
+    )
+    markers_by_location = {}
+    geolocation_status = {}
+    excluded = set()
+    invalid = set()
+    failed = 0
+    for candidate in candidates["candidates"]:
+        address = candidate["ip"]
+        ip_classification = classify_ip(address)
+        if not ip_classification["eligible"]:
+            (invalid if ip_classification["reason"] == "invalid" else excluded).add(address)
+            continue
+        location = geolocate_ip(address)
+        geolocation_status[address] = location
+        if location["status"] != "geolocated":
+            if location["status"] in {"unknown", "unavailable"}:
+                failed += 1
+            continue
+        key = (round(location["latitude"], 5), round(location["longitude"], 5))
+        marker = markers_by_location.setdefault(key, {
+            "latitude": location["latitude"],
+            "longitude": location["longitude"],
+            "city": location.get("city"),
+            "region": location.get("region"),
+            "country": location.get("country"),
+            "country_code": location.get("country_code"),
+            "source_ip_count": 0,
+            "destination_ip_count": 0,
+            "ip_addresses": set(),
+            "count": 0,
+            "attack_count": 0,
+            "normal_count": 0,
+            "attack_families": Counter(),
+            "records": [],
+        })
+        marker["source_ip_count"] += candidate["source_ip_count"]
+        marker["destination_ip_count"] += candidate["destination_ip_count"]
+        marker["ip_addresses"].add(address)
+        marker["count"] += candidate["count"]
+        marker["attack_count"] += candidate["attack_count"]
+        marker["normal_count"] += candidate["normal_count"]
+        marker["attack_families"].update(candidate["attack_families"])
+        for record in csv_analysis_store.ip_detections(
+            analysis_id,
+            address,
+            classification=classification,
+            attack_family=attack_family,
+            start_time=start_time,
+            end_time=end_time,
+            limit=10,
+        ):
+            if len(marker["records"]) < 10 and not any(
+                item["id"] == record["id"] for item in marker["records"]
+            ):
+                marker["records"].append(record)
+
+    markers = []
+    for marker in markers_by_location.values():
+        marker["ip_addresses"] = sorted(marker["ip_addresses"])
+        markers.append(marker)
+
+    connections = []
+    seen_connections = set()
+    for marker in markers:
+        for item in marker["records"]:
+            source_location = geolocation_status.get(item.get("source_ip"))
+            destination_location = geolocation_status.get(item.get("destination_ip"))
+            if (
+                not source_location
+                or not destination_location
+                or source_location.get("status") != "geolocated"
+                or destination_location.get("status") != "geolocated"
+            ):
+                continue
+            key = item.get("id")
+            if key in seen_connections:
+                continue
+            seen_connections.add(key)
+            connections.append({
+                "source_ip": item.get("source_ip"),
+                "destination_ip": item.get("destination_ip"),
+                "source_latitude": source_location["latitude"],
+                "source_longitude": source_location["longitude"],
+                "destination_latitude": destination_location["latitude"],
+                "destination_longitude": destination_location["longitude"],
+                "classification": item.get("classification"),
+                "attack_family": item.get("attack_family"),
+                "timestamp": item.get("timestamp"),
+            })
+
+    return {
+        "provider": PROVIDER,
+        "provider_docs": PROVIDER_DOCS,
+        "accuracy_notice": "Coordinates represent IP registration/network-estimated location, not the exact attacker or device location.",
+        "cache_entries": geolocation_cache_size(),
+        "filtered_record_count": candidates["filtered_record_count"],
+        "eligible_public_ip_count": sum(
+            len(marker["ip_addresses"]) for marker in markers
+        ),
+        "excluded_ip_count": len(excluded),
+        "invalid_ip_count": len(invalid),
+        "failed_geolocation_count": failed,
+        "marker_count": len(markers),
+        "connection_count": len(connections),
+        "markers": markers,
+        "connections": connections[:2000],
+    }
 
 
 @app.get("/api/threat-map")
@@ -1753,13 +2477,156 @@ def threat_map(
     attack_family: str = "All",
     start_time: str | None = None,
     end_time: str | None = None,
+    analysis_id: str | None = None,
+    data_source: str | None = None,
 ):
     if source not in {"All", "Live Capture", "Historical CSV"}:
         raise HTTPException(status_code=400, detail="Invalid source filter.")
     if classification not in {"All", "Attack", "Normal"}:
         raise HTTPException(status_code=400, detail="Invalid classification filter.")
+    if data_source is not None and data_source not in {
+        "Live Monitoring",
+        "CSV Analysis",
+        "Combined",
+    }:
+        raise HTTPException(status_code=400, detail="Invalid data source.")
 
-    detection_payload = get_detections(limit=20000)
+    if data_source == "CSV Analysis" and source == "Live Capture":
+        return {
+            "provider": PROVIDER,
+            "provider_docs": PROVIDER_DOCS,
+            "accuracy_notice": "Coordinates are IP registration/network estimates.",
+            "filtered_record_count": 0,
+            "eligible_public_ip_count": 0,
+            "excluded_ip_count": 0,
+            "invalid_ip_count": 0,
+            "failed_geolocation_count": 0,
+            "marker_count": 0,
+            "connection_count": 0,
+            "markers": [],
+            "connections": [],
+        }
+    if data_source == "Combined" and source == "Live Capture":
+        data_source = "Live Monitoring"
+        analysis_id = None
+    if data_source == "CSV Analysis" and not analysis_id:
+        return {
+            "provider": PROVIDER,
+            "provider_docs": PROVIDER_DOCS,
+            "accuracy_notice": "Coordinates are IP registration/network estimates.",
+            "filtered_record_count": 0,
+            "eligible_public_ip_count": 0,
+            "excluded_ip_count": 0,
+            "invalid_ip_count": 0,
+            "failed_geolocation_count": 0,
+            "marker_count": 0,
+            "connection_count": 0,
+            "markers": [],
+            "connections": [],
+        }
+    if data_source == "Combined" and not analysis_id:
+        data_source = "Live Monitoring"
+    if data_source == "Live Monitoring" and source == "Historical CSV":
+        return {
+            "provider": PROVIDER,
+            "provider_docs": PROVIDER_DOCS,
+            "accuracy_notice": "Coordinates are IP registration/network estimates.",
+            "filtered_record_count": 0,
+            "eligible_public_ip_count": 0,
+            "excluded_ip_count": 0,
+            "invalid_ip_count": 0,
+            "failed_geolocation_count": 0,
+            "marker_count": 0,
+            "connection_count": 0,
+            "markers": [],
+            "connections": [],
+        }
+    if data_source in {"CSV Analysis", "Combined"} and analysis_id:
+        csv_map = _csv_threat_map(
+            analysis_id,
+            classification,
+            attack_family,
+            start_time,
+            end_time,
+        )
+        if data_source == "CSV Analysis" or source == "Historical CSV":
+            return csv_map
+        live_map = threat_map(
+            source="Live Capture",
+            classification=classification,
+            attack_family=attack_family,
+            start_time=start_time,
+            end_time=end_time,
+            data_source="Live Monitoring",
+        )
+        merged = {}
+        for marker in live_map.get("markers", []) + csv_map.get("markers", []):
+            key = (round(marker["latitude"], 5), round(marker["longitude"], 5))
+            target = merged.setdefault(key, {
+                **marker,
+                "ip_addresses": [],
+                "records": [],
+                "attack_families": {},
+                "count": 0,
+                "attack_count": 0,
+                "normal_count": 0,
+                "source_ip_count": 0,
+                "destination_ip_count": 0,
+            })
+            target["ip_addresses"] = sorted(
+                set(target["ip_addresses"]) | set(marker.get("ip_addresses", []))
+            )
+            target["records"] = (target["records"] + marker.get("records", []))[:10]
+            for family, count in marker.get("attack_families", {}).items():
+                target["attack_families"][family] = (
+                    target["attack_families"].get(family, 0) + count
+                )
+            for field in (
+                "count",
+                "attack_count",
+                "normal_count",
+                "source_ip_count",
+                "destination_ip_count",
+            ):
+                target[field] += marker.get(field, 0)
+        return {
+            **live_map,
+            "filtered_record_count": (
+                live_map.get("filtered_record_count", 0)
+                + csv_map.get("filtered_record_count", 0)
+            ),
+            "eligible_public_ip_count": (
+                live_map.get("eligible_public_ip_count", 0)
+                + csv_map.get("eligible_public_ip_count", 0)
+            ),
+            "excluded_ip_count": (
+                live_map.get("excluded_ip_count", 0)
+                + csv_map.get("excluded_ip_count", 0)
+            ),
+            "invalid_ip_count": (
+                live_map.get("invalid_ip_count", 0)
+                + csv_map.get("invalid_ip_count", 0)
+            ),
+            "failed_geolocation_count": (
+                live_map.get("failed_geolocation_count", 0)
+                + csv_map.get("failed_geolocation_count", 0)
+            ),
+            "markers": list(merged.values()),
+            "marker_count": len(merged),
+            "connections": (
+                live_map.get("connections", []) + csv_map.get("connections", [])
+            )[:2000],
+            "connection_count": (
+                live_map.get("connection_count", 0)
+                + csv_map.get("connection_count", 0)
+            ),
+        }
+
+    detection_payload = (
+        get_detections(limit=20000)
+        if data_source is None
+        else {"detections": _all_live_detection_records()}
+    )
     start = _parse_report_time(start_time)
     end = _parse_report_time(end_time)
 

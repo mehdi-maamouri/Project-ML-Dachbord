@@ -112,7 +112,7 @@ class LiveCapture:
         return datetime.fromtimestamp(
             epoch,
             timezone.utc
-        ).strftime("%Y-%m-%d %H:%M:%S.%f")
+        ).isoformat(timespec="microseconds")
 
     def _make_flags(self, raw_flags):
         bits = self._number(raw_flags)

@@ -150,6 +150,10 @@ def test_short_capture_respects_chronological_buffer():
     assert len(capture.pending_flows) == 1
 
 
+def test_live_capture_timestamps_include_utc_offset():
+    assert LiveCapture._timestamp(0) == "1970-01-01T00:00:00.000000+00:00"
+
+
 def test_live_api_retains_prediction_history_after_stop():
     import main
 

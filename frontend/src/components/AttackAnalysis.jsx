@@ -21,6 +21,7 @@ import {
   XAxis,
   YAxis
 } from "recharts";
+import { useAnalysisContext } from "../AnalysisContext.jsx";
 
 const API_BASE = "http://127.0.0.1:8000";
 
@@ -57,7 +58,9 @@ function timestampBucket(value) {
 }
 
 export default function AttackAnalysis() {
+  const { dataSource, selectedAnalysis, selectedAnalysisId } = useAnalysisContext();
   const [detections, setDetections] = useState([]);
+  const [analysisAggregates, setAnalysisAggregates] = useState(null);
   const [counts, setCounts] = useState({ count: 0, live_count: 0, historical_count: 0 });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -71,11 +74,38 @@ export default function AttackAnalysis() {
 
   async function loadDetections() {
     try {
-      const response = await fetch(`${API_BASE}/api/detections?limit=20000`);
+      const parameters = new URLSearchParams({
+        page: "1",
+        page_size: "500",
+        data_source: dataSource,
+      });
+      if (selectedAnalysisId && dataSource !== "Live Monitoring") {
+        parameters.set("analysis_id", selectedAnalysisId);
+      }
+      const response = await fetch(`${API_BASE}/api/detections?${parameters}`);
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.detail || data.message || `HTTP ${response.status}`);
       setDetections(Array.isArray(data.detections) ? data.detections : []);
       setCounts({ count: data.count ?? 0, live_count: data.live_count ?? 0, historical_count: data.historical_count ?? 0 });
+      if (selectedAnalysisId && dataSource !== "Live Monitoring") {
+        const aggregateParams = new URLSearchParams({
+          attack_family: family,
+          protocol,
+          search,
+          start_time: startTime,
+          end_time: endTime,
+        });
+        const aggregateResponse = await fetch(
+          `${API_BASE}/api/csv/analyses/${encodeURIComponent(selectedAnalysisId)}/aggregates?${aggregateParams}`
+        );
+        const aggregateData = await aggregateResponse.json().catch(() => ({}));
+        if (!aggregateResponse.ok) {
+          throw new Error(aggregateData.detail || `HTTP ${aggregateResponse.status}`);
+        }
+        setAnalysisAggregates(aggregateData);
+      } else {
+        setAnalysisAggregates(null);
+      }
       setError("");
     } catch (requestError) {
       setError(requestError.message || "Unable to load attack analytics.");
@@ -88,9 +118,24 @@ export default function AttackAnalysis() {
     loadDetections();
     const timer = setInterval(loadDetections, 5000);
     return () => clearInterval(timer);
-  }, []);
+  }, [
+    dataSource,
+    selectedAnalysisId,
+    family,
+    protocol,
+    search,
+    startTime,
+    endTime,
+  ]);
 
-  const families = useMemo(() => countsBy(detections.filter(item => item.classification === "Attack"), "attack_family"), [detections]);
+  const families = useMemo(() => {
+    if (selectedAnalysis && dataSource !== "Live Monitoring") {
+      return Object.entries(selectedAnalysis.attack_family_distribution || {})
+        .map(([name, count]) => ({ name, count }))
+        .sort((left, right) => right.count - left.count);
+    }
+    return countsBy(detections.filter(item => item.classification === "Attack"), "attack_family");
+  }, [detections, selectedAnalysis, dataSource]);
   const protocols = useMemo(() => [...new Set(detections.map(item => item.protocol).filter(Boolean))].sort(), [detections]);
 
   useEffect(() => {
@@ -124,14 +169,62 @@ export default function AttackAnalysis() {
   }, [detections, source, family, protocol, search, startTime, endTime]);
 
   const attacks = useMemo(() => filtered.filter(item => item.classification === "Attack"), [filtered]);
-  const normalCount = filtered.filter(item => item.classification === "Normal").length;
-  const attackPercentage = filtered.length ? (attacks.length / filtered.length * 100).toFixed(1) : "0.0";
-  const familyDistribution = useMemo(() => countsBy(attacks, "attack_family"), [attacks]);
-  const protocolDistribution = useMemo(() => countsBy(attacks, "protocol"), [attacks]);
-  const topSourceIps = useMemo(() => countsBy(attacks, "source_ip").slice(0, 8), [attacks]);
-  const topDestinationIps = useMemo(() => countsBy(attacks, "destination_ip").slice(0, 8), [attacks]);
+  const useSessionAggregates = Boolean(
+    analysisAggregates
+    && dataSource !== "Live Monitoring"
+    && source !== "Live Capture"
+  );
+  const liveFiltered = filtered.filter(item => item.source === "Live Capture");
+  const liveAttacks = liveFiltered.filter(item => item.classification === "Attack").length;
+  const liveNormals = liveFiltered.filter(item => item.classification === "Normal").length;
+  const totalAttackCount = (useSessionAggregates ? analysisAggregates.attack_count : 0)
+    + (dataSource === "Combined" && source === "All" ? liveAttacks : 0);
+  const normalCount = (useSessionAggregates ? analysisAggregates.normal_count : 0)
+    + (useSessionAggregates
+      ? (dataSource === "Combined" && source === "All" ? liveNormals : 0)
+      : filtered.filter(item => item.classification === "Normal").length);
+  const totalFiltered = (useSessionAggregates ? analysisAggregates.total_records : 0)
+    + (useSessionAggregates
+      ? (dataSource === "Combined" && source === "All" ? liveFiltered.length : 0)
+      : filtered.length);
+  const attackPercentage = totalFiltered
+    ? (totalAttackCount / totalFiltered * 100).toFixed(1)
+    : "0.0";
+  const familyDistribution = useMemo(() => {
+    if (!useSessionAggregates) return countsBy(attacks, "attack_family");
+    const groups = new Map(
+      analysisAggregates.families.map(item => [item.name, item.count])
+    );
+    if (dataSource === "Combined" && source === "All") {
+      countsBy(liveFiltered.filter(item => item.classification === "Attack"), "attack_family")
+        .forEach(item => groups.set(item.name, (groups.get(item.name) || 0) + item.count));
+    }
+    return [...groups.entries()]
+      .map(([name, count]) => ({ name, count }))
+      .sort((left, right) => right.count - left.count);
+  }, [analysisAggregates, attacks, dataSource, liveFiltered, source, useSessionAggregates]);
+  const protocolDistribution = useSessionAggregates
+    ? analysisAggregates.protocols
+    : countsBy(attacks, "protocol");
+  const topSourceIps = useSessionAggregates
+    ? analysisAggregates.top_source_ips
+    : countsBy(attacks, "source_ip").slice(0, 8);
+  const topDestinationIps = useSessionAggregates
+    ? analysisAggregates.top_destination_ips
+    : countsBy(attacks, "destination_ip").slice(0, 8);
 
   const activity = useMemo(() => {
+    if (useSessionAggregates) {
+      return analysisAggregates.hourly_activity.map(item => ({
+        timestamp: `${item.hour}:00:00+00:00`,
+        label: new Date(`${item.hour}:00:00+00:00`).toLocaleString([], {
+          month: "short",
+          day: "numeric",
+          hour: "2-digit",
+        }),
+        count: item.count,
+      }));
+    }
     const buckets = new Map();
     attacks.forEach(item => {
       const bucket = timestampBucket(item.timestamp);
@@ -143,11 +236,17 @@ export default function AttackAnalysis() {
       label: new Date(timestamp).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit" }),
       count
     })).sort((a, b) => a.timestamp.localeCompare(b.timestamp));
-  }, [attacks]);
+  }, [analysisAggregates, attacks, useSessionAggregates]);
 
-  const liveAttackCount = attacks.filter(item => item.source === "Live Capture").length;
-  const historicalAttackCount = attacks.filter(item => item.source === "Historical CSV").length;
-  const uniqueSourceIps = new Set(attacks.map(item => item.source_ip).filter(Boolean)).size;
+  const liveAttackCount = useSessionAggregates
+    ? (dataSource === "Combined" && source === "All" ? liveAttacks : 0)
+    : liveAttacks;
+  const historicalAttackCount = useSessionAggregates
+    ? analysisAggregates.attack_count
+    : attacks.filter(item => item.source === "Historical CSV").length;
+  const uniqueSourceIps = useSessionAggregates
+    ? analysisAggregates.unique_attack_source_ips
+    : new Set(attacks.map(item => item.source_ip).filter(Boolean)).size;
   const mostFrequentFamily = familyDistribution[0]?.name || "—";
 
   const selectedFamilyRecords = useMemo(() => {
@@ -171,7 +270,7 @@ export default function AttackAnalysis() {
     <div className="attack-page">
       <div className="heading attack-heading">
         <div className="globe-icon"><Crosshair size={38} /></div>
-        <div><h1>Attack Analysis</h1><p>Real attack analytics from live capture and historical CSV detections.</p></div>
+        <div><h1>Attack Analysis</h1><p>{dataSource} attack analytics{selectedAnalysis?.filename ? ` · ${selectedAnalysis.filename}` : ""}.</p></div>
         <button type="button" className="range" onClick={loadDetections} disabled={loading}><RefreshCw size={15} className={loading ? "attack-spinner" : ""} /> Refresh</button>
       </div>
 
@@ -190,7 +289,7 @@ export default function AttackAnalysis() {
       </section>
 
       <div className="attack-metrics">
-        <div className="capture-stat"><small>Total attacks</small><strong className="attack-red">{attacks.length.toLocaleString()}</strong><em>{liveAttackCount.toLocaleString()} live · {historicalAttackCount.toLocaleString()} historical</em></div>
+        <div className="capture-stat"><small>Total attacks</small><strong className="attack-red">{totalAttackCount.toLocaleString()}</strong><em>{liveAttackCount.toLocaleString()} live · {historicalAttackCount.toLocaleString()} CSV</em></div>
         <div className="capture-stat"><small>Normal traffic</small><strong className="attack-green">{normalCount.toLocaleString()}</strong><em>Filtered detections</em></div>
         <div className="capture-stat"><small>Attack percentage</small><strong className="attack-amber">{attackPercentage}%</strong><em>Attacks / filtered records</em></div>
         <div className="capture-stat"><small>Attack families</small><strong>{familyDistribution.length.toLocaleString()}</strong><em>Most frequent: {mostFrequentFamily}</em></div>
