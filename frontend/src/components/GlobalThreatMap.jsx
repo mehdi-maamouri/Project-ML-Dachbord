@@ -4,6 +4,43 @@ import LeafletThreatMap from "./LeafletThreatMap.jsx";
 import { useAnalysisContext } from "../AnalysisContext.jsx";
 
 const API_BASE = "http://127.0.0.1:8000";
+const CSV_MAP_CACHE_TTL_MS = 5 * 60 * 1000;
+const csvMapCache = new Map();
+const mapRequests = new Map();
+
+async function requestThreatMap(url, cacheCompletedCsv, forceRefresh = false) {
+  if (forceRefresh) csvMapCache.delete(url);
+  if (cacheCompletedCsv && !forceRefresh) {
+    const cached = csvMapCache.get(url);
+    if (cached && cached.expiresAt > Date.now()) return cached.result;
+    csvMapCache.delete(url);
+  }
+
+  let request = mapRequests.get(url);
+  if (!request) {
+    request = (async () => {
+      const response = await fetch(url);
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.detail || data.message || `HTTP ${response.status}`);
+      return data;
+    })();
+    mapRequests.set(url, request);
+  }
+
+  try {
+    const result = await request;
+    if (cacheCompletedCsv) {
+      if (csvMapCache.size >= 8) csvMapCache.delete(csvMapCache.keys().next().value);
+      csvMapCache.set(url, {
+        result,
+        expiresAt: Date.now() + CSV_MAP_CACHE_TTL_MS
+      });
+    }
+    return result;
+  } finally {
+    if (mapRequests.get(url) === request) mapRequests.delete(url);
+  }
+}
 
 function projectLongitude(longitude) {
   return ((longitude + 180) / 360) * 1000;
@@ -37,7 +74,7 @@ export default function GlobalThreatMap() {
     return [...new Set(result.markers.flatMap(marker => Object.keys(marker.attack_families || {})))].sort();
   }, [dataSource, result, selectedAnalysis]);
 
-  async function loadThreatMap() {
+  async function loadThreatMap(forceRefresh = false) {
     setLoading(true);
     setError("");
 
@@ -54,9 +91,12 @@ export default function GlobalThreatMap() {
     if (endTime) parameters.set("end_time", endTime);
 
     try {
-      const response = await fetch(`${API_BASE}/api/threat-map?${parameters}`);
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(data.detail || data.message || `HTTP ${response.status}`);
+      const url = `${API_BASE}/api/threat-map?${parameters}`;
+      const data = await requestThreatMap(
+        url,
+        dataSource === "CSV Analysis" && selectedAnalysis?.status === "completed",
+        forceRefresh
+      );
       setResult(data);
       setSelected(null);
     } catch (requestError) {
@@ -99,13 +139,31 @@ export default function GlobalThreatMap() {
   );
   const filteredRecordCount = result?.filtered_record_count
     ?? (unfilteredCsvView ? selectedAnalysis.total_records : 0);
+  const emptyMapTitle = !result?.filtered_record_count
+    ? "No detections available"
+    : result.eligible_public_ip_count
+      ? "Public IP geolocation unavailable"
+      : "No public IPs among the endpoints checked";
+  const emptyMapDescription = !result?.filtered_record_count
+    ? "No real public-IP detection coordinates are available."
+    : result.eligible_public_ip_count
+      ? `${result.failed_geolocation_count || 0} of ${result.eligible_public_ip_count} eligible public IP lookups did not resolve.`
+      : `${result.excluded_ip_count || 0} private/reserved and ${result.invalid_ip_count || 0} invalid/non-IP endpoints were skipped; only public IPs can be geolocated.`;
+  const providerLabel = loading
+    ? "Loading geolocation..."
+    : result?.provider || "Provider unavailable";
+  const providerStatusClass = loading
+    ? "threat-map-status-loading"
+    : error || !result?.provider
+      ? "threat-map-status-unavailable"
+      : "threat-map-status-configured";
 
   return (
     <div className="threat-map-page">
       <div className="heading threat-map-heading">
         <div className="globe-icon"><Globe2 size={38} /></div>
         <div><h1>Global Threat Map</h1><p>Public IP network-location estimates from real detection records.</p></div>
-        <button type="button" className="range" onClick={loadThreatMap} disabled={loading}><RefreshCw size={15} className={loading ? "threat-map-spinner" : ""}/> Refresh</button>
+        <button type="button" className="range" onClick={() => loadThreatMap(true)} disabled={loading}><RefreshCw size={15} className={loading ? "threat-map-spinner" : ""}/> Refresh</button>
       </div>
 
       {error && <div className="csv-error threat-map-error" role="alert"><AlertCircle size={18}/><span>{error}</span></div>}
@@ -126,25 +184,21 @@ export default function GlobalThreatMap() {
 
       <div className="threat-map-metrics">
         <div className="capture-stat"><small>Filtered detections</small><strong>{filteredRecordCount.toLocaleString()}</strong></div>
-        <div className="capture-stat"><small>Public IPs eligible</small><strong>{(result?.eligible_public_ip_count ?? 0).toLocaleString()}</strong></div>
-        <div className="capture-stat"><small>Map locations</small><strong>{(result?.marker_count ?? 0).toLocaleString()}</strong></div>
-        <div className="capture-stat"><small>Private/invalid excluded</small><strong>{((result?.excluded_ip_count ?? 0) + (result?.invalid_ip_count ?? 0)).toLocaleString()}</strong></div>
+        <div className="capture-stat"><small>Eligible public IPs</small><strong>{loading ? "…" : (result?.eligible_public_ip_count ?? 0).toLocaleString()}</strong></div>
+        <div className="capture-stat"><small>Map locations</small><strong>{loading ? "…" : (result?.marker_count ?? 0).toLocaleString()}</strong></div>
+        <div className="capture-stat"><small>Private/invalid excluded</small><strong>{loading ? "…" : ((result?.excluded_ip_count ?? 0) + (result?.invalid_ip_count ?? 0)).toLocaleString()}</strong></div>
       </div>
 
       <section className="panel threat-map-panel">
-        <div className="panel-head"><div><Globe2/><b>Geolocated network locations</b></div><span className="live"><i/> {result?.provider || "Provider unavailable"}</span></div>
+        <div className="panel-head"><div><Globe2/><b>Geolocated network locations</b></div><span className={`live ${providerStatusClass}`}><i/> {providerLabel}</span></div>
         <div className="threat-map-layout">
           <div className="threat-map-canvas">
             <LeafletThreatMap result={result} />
             {/* Real geographic rendering is provided by Leaflet. */}
             {!loading && !markers.length && (
               <div className="threat-map-empty">
-                <strong>{result?.filtered_record_count ? "No locations resolved" : "No detections available"}</strong>
-                <span>
-                  {result?.filtered_record_count
-                    ? `${result.failed_geolocation_count || 0} geolocation lookups unavailable · ${result.excluded_ip_count + result.invalid_ip_count} private or invalid IPs excluded`
-                    : "No real public-IP detection coordinates are available."}
-                </span>
+                <strong>{emptyMapTitle}</strong>
+                <span>{emptyMapDescription}</span>
               </div>
             )}
           </div>
@@ -176,7 +230,7 @@ export default function GlobalThreatMap() {
             )}
           </aside>
         </div>
-        <div className="threat-map-provider"><strong>Provider:</strong> {result?.provider || "Unavailable"} · {result?.accuracy_notice || "Coordinates are estimated network locations."} · {result?.connection_count || 0} verified connections</div>
+        <div className="threat-map-provider"><strong>Provider:</strong> {providerLabel} · {result?.accuracy_notice || "Coordinates are estimated network locations."} · {loading ? "…" : (result?.connection_count || 0)} verified connections</div>
       </section>
     </div>
   );

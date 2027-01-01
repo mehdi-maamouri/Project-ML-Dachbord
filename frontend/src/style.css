@@ -542,6 +542,9 @@ footer{display:flex;justify-content:space-between;color:#527493;font-size:9px;le
 .threat-map-details-empty span { max-width:220px; font-size:9px }
 .threat-map-provider { border-top:1px solid #0c3559; color:#7697b7; font-size:9px; line-height:1.5; padding:10px 14px }
 .threat-map-provider strong { color:#b9d1e6 }
+.threat-map-status-loading i { background:#f59e0b; box-shadow:0 0 8px #f59e0b }
+.threat-map-status-configured i { background:#60a5fa; box-shadow:0 0 8px #60a5fa }
+.threat-map-status-unavailable i { background:#f43f5e; box-shadow:0 0 8px #f43f5e }
 @media(max-width:1100px) { .threat-map-toolbar { grid-template-columns:repeat(3,minmax(0,1fr)) } }
 @media(max-width:900px) { .threat-map-layout { grid-template-columns:1fr } .threat-map-canvas { border-right:0; border-bottom:1px solid #0c3559 } .leaflet-threat-map { height:520px; min-height:520px } .threat-map-details { max-height:none } }
 @media(max-width:700px) { .threat-map-metrics { grid-template-columns:repeat(2,minmax(0,1fr)) } .threat-map-toolbar { grid-template-columns:1fr 1fr } }

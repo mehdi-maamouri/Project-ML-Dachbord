@@ -2482,6 +2482,7 @@ def _csv_threat_map(analysis_id, classification, attack_family, start_time, end_
     )
     markers_by_location = {}
     geolocation_status = {}
+    eligible_public_ips = set()
     excluded = set()
     invalid = set()
     failed = 0
@@ -2491,6 +2492,7 @@ def _csv_threat_map(analysis_id, classification, attack_family, start_time, end_
         if not ip_classification["eligible"]:
             (invalid if ip_classification["reason"] == "invalid" else excluded).add(address)
             continue
+        eligible_public_ips.add(address)
         location = geolocate_ip(address)
         geolocation_status[address] = location
         if location["status"] != "geolocated":
@@ -2575,9 +2577,8 @@ def _csv_threat_map(analysis_id, classification, attack_family, start_time, end_
         "accuracy_notice": "Coordinates represent IP registration/network-estimated location, not the exact attacker or device location.",
         "cache_entries": geolocation_cache_size(),
         "filtered_record_count": candidates["filtered_record_count"],
-        "eligible_public_ip_count": sum(
-            len(marker["ip_addresses"]) for marker in markers
-        ),
+        "candidate_ip_count": len(candidates["candidates"]),
+        "eligible_public_ip_count": len(eligible_public_ips),
         "excluded_ip_count": len(excluded),
         "invalid_ip_count": len(invalid),
         "failed_geolocation_count": failed,

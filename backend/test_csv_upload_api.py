@@ -189,6 +189,49 @@ def test_anomaly_summary_uses_persisted_scores_and_is_cached(tmp_path):
     }
 
 
+def test_csv_threat_map_counts_public_ips_when_geolocation_fails(api_client, monkeypatch):
+    client, _ = api_client
+    store = main.csv_analysis_store
+    analysis_id = "map-geolocation-failure"
+    store.create(analysis_id, "map.csv")
+    store.insert_detections(analysis_id, [{
+        "row": 1,
+        "timestamp": "2026-12-27T20:06:30",
+        "source_ip": "8.8.8.8",
+        "destination_ip": "192.168.1.10",
+        "classification": "Attack",
+        "attack_family": "Probe",
+    }])
+    store.complete(analysis_id, {
+        "format": "Pre-engineered",
+        "total_rows": 1,
+        "attack_count": 1,
+        "normal_count": 0,
+    })
+    monkeypatch.setattr(main, "geolocate_ip", lambda address: {
+        "ip": address,
+        "eligible": True,
+        "status": "unavailable",
+        "latitude": None,
+        "longitude": None,
+    })
+
+    response = client.get(
+        "/api/threat-map",
+        params={
+            "data_source": "CSV Analysis",
+            "analysis_id": analysis_id,
+        },
+    )
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["candidate_ip_count"] == 2
+    assert result["eligible_public_ip_count"] == 1
+    assert result["failed_geolocation_count"] == 1
+    assert result["marker_count"] == 0
+
+
 def test_preengineered_upload_keeps_prediction_mode(api_client):
     client, observed_batches = api_client
     data = {column: [0, 0] for column in MODEL_COLUMNS}
