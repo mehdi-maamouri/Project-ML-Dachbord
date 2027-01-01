@@ -1,0 +1,1944 @@
+
+import asyncio
+import copy
+import os
+import math
+import csv
+import io
+import shutil
+import tempfile
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from collections import Counter
+
+import joblib
+import pandas as pd
+import numpy as np
+
+from fastapi import FastAPI, HTTPException, UploadFile, File
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+import pymupdf
+from live_pipeline import LivePipeline
+from explainability import get_cached_explainability
+from model_performance import get_model_performance
+from anomaly_detection import get_isolation_detector, get_historical_anomaly_records
+from geolocation import (
+    PROVIDER,
+    PROVIDER_DOCS,
+    CACHE_TTL_SECONDS,
+    classify_ip,
+    geolocate_ip,
+    geolocation_cache_size,
+)
+from feature_engineering import MODEL_COLUMNS
+from csv_upload_processing import (
+    DiskBackedRawCidds,
+    LABEL_COLUMNS,
+    detect_csv_format,
+)
+
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+BASE = Path(__file__).resolve().parent
+
+MODEL_PATH = Path(
+    os.getenv("CYBERSHIELD_MODEL", BASE / "final_models.joblib")
+)
+
+bundle = None
+load_error = None
+live_pipeline = None
+historical_detections = []
+HISTORICAL_DETECTION_LIMIT = 20_000
+report_history = []
+
+THRESHOLD = 0.5
+BATCH_SIZE = 10_000
+SAMPLE_LIMIT = 20
+
+CATEGORICAL_COLUMNS = ["Proto", "Flags"]
+CSV_JOB_ROOT = Path(tempfile.gettempdir()) / "cybershield-csv-jobs"
+CSV_JOB_ROOT.mkdir(parents=True, exist_ok=True)
+csv_jobs = {}
+csv_job_tasks = set()
+csv_jobs_lock = threading.RLock()
+csv_prediction_lock = threading.Lock()
+
+
+# ============================================================
+# FASTAPI APPLICATION
+# ============================================================
+
+app = FastAPI(
+    title="CyberShield API",
+    description="Machine Learning Network Intrusion Detection API",
+    version="0.3.0",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ============================================================
+# REQUEST MODEL
+# ============================================================
+
+class TrafficFlow(BaseModel):
+    features: dict[str, Any]
+
+
+class ReportConfig(BaseModel):
+    report_type: str
+    source: str = "All"
+    start_time: str | None = None
+    end_time: str | None = None
+    attack_family: str = "All"
+    anomaly_status: str = "All"
+
+
+class ReportExportConfig(ReportConfig):
+    format: str
+
+
+# ============================================================
+# MODEL LOADING
+# ============================================================
+
+def get_bundle():
+
+    global bundle, load_error
+
+    if bundle is None:
+
+        if not MODEL_PATH.exists():
+            raise HTTPException(
+                status_code=503,
+                detail=f"Model file not found: {MODEL_PATH.name}",
+            )
+
+        try:
+            # Only load your own trusted model artifact.
+            bundle = joblib.load(MODEL_PATH)
+            load_error = None
+
+        except Exception as exc:
+            load_error = str(exc)
+
+            raise HTTPException(
+                status_code=503,
+                detail=f"Could not load model: {load_error}",
+            )
+
+    return bundle
+
+
+# ============================================================
+# FEATURE VALIDATION
+# ============================================================
+
+def prepare_features(features, columns):
+
+    missing = [
+        column
+        for column in columns
+        if column not in features
+    ]
+
+    if missing:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "message": "Missing model features",
+                "missing": missing,
+            },
+        )
+
+    cleaned = {}
+
+    for column in columns:
+
+        value = features[column]
+
+        # Missing values are allowed because the trained
+        # preprocessing pipelines contain imputers.
+        if pd.isna(value) or (
+            isinstance(value, str) and not value.strip()
+        ):
+            cleaned[column] = np.nan
+            continue
+
+        if column in CATEGORICAL_COLUMNS:
+
+            if not isinstance(value, str):
+                value = str(value)
+
+            cleaned[column] = value.strip()
+
+        else:
+
+            try:
+                number = float(value)
+
+            except (TypeError, ValueError):
+
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "message": "Invalid numerical feature",
+                        "feature": column,
+                        "received": str(value),
+                    },
+                )
+
+            if math.isinf(number):
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "message": "Infinite values are not allowed",
+                        "feature": column,
+                    },
+                )
+
+            cleaned[column] = number
+
+    return pd.DataFrame(
+        [cleaned],
+        columns=columns,
+    )
+
+
+# ============================================================
+# SHARED PREDICTION LOGIC
+# ============================================================
+
+
+def predict_dataframe(df, b):
+
+    binary_model = b["binary"]
+    multiclass_model = b.get("multiclass")
+    family_labels = b.get("families", [])
+
+    binary_classes = list(binary_model.classes_)
+
+    if 1 not in binary_classes:
+        raise ValueError(
+            "Binary model does not contain attack class 1."
+        )
+
+    attack_index = binary_classes.index(1)
+
+    binary_probabilities = binary_model.predict_proba(df)
+    attack_probabilities = binary_probabilities[:, attack_index]
+
+    is_attack = attack_probabilities >= THRESHOLD
+
+    classifications = np.where(
+        is_attack,
+        "Attack",
+        "Normal",
+    )
+
+    # Preserve the multiclass model's original prediction.
+    multiclass_predictions = [None] * len(df)
+    multiclass_confidences = [None] * len(df)
+
+    # Only classify flows marked as attacks by the binary model.
+    if multiclass_model is not None and is_attack.any():
+
+        attack_rows = df.loc[is_attack]
+
+        probabilities = multiclass_model.predict_proba(attack_rows)
+
+        predicted_indices = probabilities.argmax(axis=1)
+        predicted_classes = multiclass_model.classes_[predicted_indices]
+
+        for position, class_id, confidence in zip(
+            np.where(is_attack)[0],
+            predicted_classes,
+            probabilities.max(axis=1),
+        ):
+
+            class_id = int(class_id)
+
+            if class_id < 0 or class_id >= len(family_labels):
+                raise ValueError(
+                    "Multiclass prediction does not match saved family labels."
+                )
+
+            multiclass_predictions[position] = str(
+                family_labels[class_id]
+            )
+
+            multiclass_confidences[position] = float(confidence)
+
+    results = []
+
+    for i in range(len(df)):
+
+        attack_probability = float(attack_probabilities[i])
+
+        confidence = (
+            attack_probability
+            if is_attack[i]
+            else 1.0 - attack_probability
+        )
+
+        multiclass_prediction = multiclass_predictions[i]
+        multiclass_confidence = multiclass_confidences[i]
+
+        # A normal multiclass prediction is not an attack family.
+        if (
+            is_attack[i]
+            and multiclass_prediction is not None
+            and multiclass_prediction != "normal"
+        ):
+            attack_family = multiclass_prediction
+        else:
+            attack_family = None
+
+        model_disagreement = (
+            bool(is_attack[i])
+            and multiclass_prediction == "normal"
+        )
+
+        results.append({
+            "classification": str(classifications[i]),
+            "attack_probability": round(attack_probability, 6),
+            "confidence": round(float(confidence), 6),
+
+            "attack_family": attack_family,
+            "family_confidence": (
+                round(multiclass_confidence, 6)
+                if attack_family is not None
+                else None
+            ),
+
+            "multiclass_prediction": multiclass_prediction,
+            "multiclass_confidence": (
+                round(multiclass_confidence, 6)
+                if multiclass_confidence is not None
+                else None
+            ),
+
+            "model_disagreement": model_disagreement,
+        })
+
+    return results
+
+
+# ============================================================
+# HEALTH CHECK
+# ============================================================
+
+@app.get("/api/health")
+def health():
+
+    return {
+        "api": "online",
+        "model_file_present": MODEL_PATH.exists(),
+        "models_loaded": bundle is not None,
+        "load_error": load_error,
+    }
+
+
+# ============================================================
+# MODEL INFORMATION
+# ============================================================
+
+@app.get("/api/model-performance")
+def model_performance():
+    try:
+        return get_model_performance()
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=503, detail=f"Model performance data unavailable: {exc}")
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Model performance evaluation failed: {exc}")
+
+
+@app.get("/api/settings")
+def settings():
+    b = get_bundle()
+    live_status = live_capture_status()
+
+    binary_model = b.get("binary")
+    multiclass_model = b.get("multiclass")
+
+    return {
+        "application": {
+            "name": "CyberShield SOC",
+            "frontend_version": "0.1.0",
+            "backend_name": app.title,
+            "backend_version": app.version,
+        },
+        "api": {
+            "url": "http://127.0.0.1:8000",
+            "backend_available": True,
+            "model_file_present": MODEL_PATH.exists(),
+            "models_loaded": bundle is not None,
+            "load_error": load_error,
+        },
+        "live_monitoring": {
+            "running": bool(live_status.get("running") or live_status.get("capture", {}).get("running")),
+            "interface": live_status.get("capture", {}).get("interface"),
+            "capture_error": live_status.get("error") or live_status.get("capture", {}).get("error"),
+        },
+        "detection": {
+            "binary_available": binary_model is not None,
+            "binary_model": type(binary_model).__name__ if binary_model is not None else None,
+            "binary_algorithm": type(binary_model.steps[-1][1]).__name__ if binary_model is not None and hasattr(binary_model, "steps") else None,
+            "multiclass_available": multiclass_model is not None,
+            "multiclass_model": type(multiclass_model).__name__ if multiclass_model is not None else None,
+            "multiclass_algorithm": type(multiclass_model.steps[-1][1]).__name__ if multiclass_model is not None and hasattr(multiclass_model, "steps") else None,
+            "feature_count": len(b.get("columns", [])),
+            "selection": b.get("selection"),
+            "threshold": THRESHOLD,
+            "threshold_mutable": False,
+        },
+        "geolocation": {
+            "provider": PROVIDER,
+            "provider_docs": PROVIDER_DOCS,
+            "cache_duration_seconds": CACHE_TTL_SECONDS,
+            "accuracy_notice": "IP locations are registration/network estimates, not exact attacker or device locations.",
+        },
+    }
+
+
+@app.get("/api/model-info")
+def model_info():
+
+    b = get_bundle()
+
+    return {
+        "binary_available": "binary" in b,
+        "multiclass_available": "multiclass" in b,
+        "families": b.get("families", []),
+        "columns": b.get("columns", []),
+        "feature_count": len(b.get("columns", [])),
+        "selection": b.get("selection"),
+        "threshold": THRESHOLD,
+    }
+
+
+@app.get("/api/explainability")
+def explainability():
+
+    b = get_bundle()
+
+    try:
+        return get_cached_explainability(
+            b,
+            MODEL_PATH,
+            BASE / "data",
+        )
+
+    except HTTPException:
+        raise
+
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Explainability calculation failed: {exc}",
+        )
+
+
+# ============================================================
+# MANUAL SINGLE-FLOW PREDICTION
+# ============================================================
+
+@app.post("/api/predict")
+def predict(flow: TrafficFlow):
+
+    b = get_bundle()
+
+    if "binary" not in b:
+        raise HTTPException(
+            status_code=503,
+            detail="Binary classifier is missing from the model.",
+        )
+
+    columns = b["columns"]
+
+    row = prepare_features(
+        flow.features,
+        columns,
+    )
+
+    try:
+        result = predict_dataframe(row, b)[0]
+
+        result["threshold"] = THRESHOLD
+        result["model"] = "CyberShield CIDDS-001"
+
+        return result
+
+    except HTTPException:
+        raise
+
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Prediction failed: {exc}",
+        )
+
+
+# ============================================================
+# CSV UPLOAD AND BATCH PREDICTION
+# ============================================================
+
+CSV_METADATA_ALIASES = {
+    "timestamp": ["Date first seen", "Timestamp", "timestamp", "Date", "Time"],
+    "source_ip": ["Src IP Addr", "Source IP", "Src IP", "source_ip", "src_ip"],
+    "destination_ip": [
+        "Dst IP Addr",
+        "Destination IP",
+        "Dst IP",
+        "Dest IP",
+        "destination_ip",
+        "dst_ip",
+    ],
+    "source_port": ["Src Pt", "Source Port", "Src Port", "source_port", "src_port"],
+    "destination_port": [
+        "Dst Pt",
+        "Destination Port",
+        "Dst Port",
+        "Dest Port",
+        "destination_port",
+        "dst_port",
+    ],
+    "protocol": ["Proto", "Protocol", "protocol"],
+}
+
+
+def _csv_job_progress(job_id, values):
+    with csv_jobs_lock:
+        job = csv_jobs.get(job_id)
+        if job is not None:
+            job.update(copy.deepcopy(values))
+
+
+def _prepare_csv_model_features(frame, columns, invalid_reasons):
+    features = frame[columns].copy()
+    invalid_rows = np.zeros(len(features), dtype=bool)
+
+    for column in columns:
+        values = features[column]
+        if column in CATEGORICAL_COLUMNS:
+            missing = (
+                values.isna()
+                | values.map(
+                    lambda value: isinstance(value, str) and not value.strip()
+                )
+            )
+            missing_count = int(missing.sum())
+            if missing_count:
+                invalid_reasons[column] = (
+                    invalid_reasons.get(column, 0) + missing_count
+                )
+            invalid_rows |= missing.to_numpy()
+            features[column] = values.map(
+                lambda value: (
+                    np.nan
+                    if pd.isna(value) or (
+                        isinstance(value, str) and not value.strip()
+                    )
+                    else str(value).strip()
+                )
+            )
+        else:
+            numeric = pd.to_numeric(values, errors="coerce")
+            if np.isinf(numeric.dropna()).any():
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Infinite values found in column: {column}",
+                )
+            missing = numeric.isna()
+            missing_count = int(missing.sum())
+            if missing_count:
+                invalid_reasons[column] = (
+                    invalid_reasons.get(column, 0) + missing_count
+                )
+            invalid_rows |= missing.to_numpy()
+            features[column] = numeric
+
+    return features[columns], int(invalid_rows.sum())
+
+
+def _csv_label_distribution(counter):
+    return dict(sorted(counter.items()))
+
+
+def _run_csv_analysis(csv_path, filename, model_bundle, progress=None):
+    started_at = time.perf_counter()
+    columns = model_bundle["columns"]
+
+    def publish(**values):
+        if progress is not None:
+            progress(values)
+
+    try:
+        header = pd.read_csv(csv_path, nrows=0)
+    except pd.errors.EmptyDataError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="The uploaded CSV file is empty.",
+        ) from exc
+    except pd.errors.ParserError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Could not parse CSV: {exc}",
+        ) from exc
+
+    input_format = detect_csv_format(header.columns, columns)
+    if input_format is None:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "message": (
+                    "CSV columns match neither the model's pre-engineered "
+                    "schema nor the raw CIDDS-001 schema."
+                ),
+                "required_feature_count": len(columns),
+            },
+        )
+    if input_format == "raw_cidds" and columns != MODEL_COLUMNS:
+        raise HTTPException(
+            status_code=503,
+            detail="Raw CIDDS feature engineering does not match the loaded model schema.",
+        )
+
+    display_format = (
+        "Raw CIDDS-001" if input_format == "raw_cidds" else "Pre-engineered"
+    )
+    available_metadata = {
+        field: next(
+            (name for name in aliases if name in header.columns),
+            None,
+        )
+        for field, aliases in CSV_METADATA_ALIASES.items()
+    }
+
+    original_row_count = 0
+    feature_ready_records = 0
+    engineered_records = 0
+    rejected_records = 0
+    invalid_records = 0
+    invalid_feature_records = 0
+    rejection_reasons = Counter()
+    invalid_reasons = Counter()
+    invalid_feature_reasons = Counter()
+    class_distribution = Counter()
+    attack_type_distribution = Counter()
+    total_predictions = 0
+    attack_count = 0
+    normal_count = 0
+    family_counts = Counter()
+    sample_predictions = []
+    detections = []
+    engineering_total = None
+
+    def progress_snapshot(phase):
+        publish(
+            status="running",
+            phase=phase,
+            detected_format=display_format,
+            original_row_count=original_row_count,
+            feature_engineering_progress={
+                "processed": feature_ready_records,
+                "total": engineering_total,
+                "engineered_records": engineered_records,
+                "feature_ready_records": feature_ready_records,
+                "rejected_records": rejected_records,
+                "invalid_records": invalid_records,
+                "invalid_feature_records": invalid_feature_records,
+                "rejection_reasons": dict(rejection_reasons),
+                "invalid_reasons": dict(invalid_reasons),
+                "invalid_feature_reasons": dict(invalid_feature_reasons),
+            },
+            prediction_progress={
+                "processed": total_predictions,
+                "total": engineering_total,
+                "attack_count": attack_count,
+                "normal_count": normal_count,
+            },
+        )
+
+    def retain_label_distribution(labels):
+        if "class" in labels.columns:
+            class_distribution.update(
+                {
+                    "(missing)" if pd.isna(value) else str(value): int(count)
+                    for value, count in labels["class"].value_counts(
+                        dropna=False
+                    ).items()
+                }
+            )
+        if "attackType" in labels.columns:
+            attack_type_distribution.update(
+                {
+                    "(missing)" if pd.isna(value) else str(value): int(count)
+                    for value, count in labels["attackType"].value_counts(
+                        dropna=False
+                    ).items()
+                }
+            )
+
+    def process_batch(features, metadata, labels, source_rows):
+        nonlocal feature_ready_records
+        nonlocal engineered_records
+        nonlocal invalid_records
+        nonlocal invalid_feature_records
+        nonlocal total_predictions
+        nonlocal attack_count
+        nonlocal normal_count
+
+        model_features, invalid_batch_rows = _prepare_csv_model_features(
+            features,
+            columns,
+            (
+                invalid_feature_reasons
+                if input_format == "raw_cidds"
+                else invalid_reasons
+            ),
+        )
+        feature_ready_records += len(model_features)
+        if input_format == "raw_cidds":
+            engineered_records += len(model_features)
+            invalid_feature_records += invalid_batch_rows
+        else:
+            invalid_records += invalid_batch_rows
+        retain_label_distribution(labels)
+        progress_snapshot(
+            "feature_engineering"
+            if input_format == "raw_cidds"
+            else "feature_validation"
+        )
+
+        results = predict_dataframe(model_features, model_bundle)
+        anomaly_records = get_isolation_detector().score_dataframe(model_features)
+
+        for position, result in enumerate(results):
+            total_predictions += 1
+            if result["classification"] == "Attack":
+                attack_count += 1
+                family = result["attack_family"]
+                if family is not None:
+                    family_counts[family] += 1
+            else:
+                normal_count += 1
+
+            source_row = int(source_rows[position])
+            if len(sample_predictions) < SAMPLE_LIMIT:
+                sample_predictions.append({
+                    "row": source_row,
+                    **result,
+                })
+
+            if len(detections) < HISTORICAL_DETECTION_LIMIT:
+                def metadata_value(field):
+                    raw_metadata_columns = {
+                        "timestamp": "Date first seen",
+                        "source_ip": "Src IP Addr",
+                        "destination_ip": "Dst IP Addr",
+                        "source_port": "Src Pt",
+                        "destination_port": "Dst Pt",
+                        "protocol": "Proto",
+                    }
+                    column = (
+                        raw_metadata_columns[field]
+                        if input_format == "raw_cidds"
+                        else available_metadata[field]
+                    )
+                    if column is None or column not in metadata.columns:
+                        return None
+                    return _live_json_value(metadata.iloc[position][column])
+
+                detections.append({
+                    "id": f"csv-{total_predictions}",
+                    "timestamp": metadata_value("timestamp"),
+                    "source": "Historical CSV",
+                    "source_ip": metadata_value("source_ip"),
+                    "destination_ip": metadata_value("destination_ip"),
+                    "source_port": metadata_value("source_port"),
+                    "destination_port": metadata_value("destination_port"),
+                    "protocol": metadata_value("protocol"),
+                    "classification": result["classification"],
+                    "attack_family": result["attack_family"],
+                    "confidence": result["confidence"],
+                    "attack_probability": result["attack_probability"],
+                    "family_confidence": result["family_confidence"],
+                    "filename": filename,
+                    "row": source_row,
+                    **anomaly_records[position],
+                })
+
+        progress_snapshot("prediction")
+
+    if input_format == "raw_cidds":
+        with tempfile.TemporaryDirectory(
+            prefix="csv-stage-",
+            dir=CSV_JOB_ROOT,
+        ) as staging_directory:
+            database_path = Path(staging_directory) / "raw-cidds.sqlite3"
+            with DiskBackedRawCidds(
+                csv_path,
+                database_path,
+                batch_size=BATCH_SIZE,
+            ) as raw_data:
+                def raw_stage_progress(values):
+                    nonlocal original_row_count
+                    nonlocal rejected_records
+                    nonlocal invalid_records
+                    nonlocal engineering_total
+                    original_row_count = values["original_row_count"]
+                    rejected_records = values["rejected_records"]
+                    invalid_records = values["invalid_records"]
+                    rejection_reasons.clear()
+                    rejection_reasons.update(values["rejection_reasons"])
+                    invalid_reasons.clear()
+                    invalid_reasons.update(values["invalid_reasons"])
+                    if "engineering_total" in values:
+                        engineering_total = values["engineering_total"]
+                    progress_snapshot(values["phase"])
+
+                raw_data.stage(progress=raw_stage_progress)
+                for batch in raw_data.iter_engineered_batches():
+                    process_batch(
+                        batch["features"],
+                        batch["metadata"],
+                        batch["labels"],
+                        batch["source_rows"],
+                    )
+    else:
+        read_columns = list(dict.fromkeys(
+            columns
+            + [
+                name for name in available_metadata.values()
+                if name is not None
+            ]
+            + [name for name in LABEL_COLUMNS if name in header.columns]
+        ))
+        try:
+            reader = pd.read_csv(
+                csv_path,
+                chunksize=BATCH_SIZE,
+                usecols=read_columns,
+                low_memory=False,
+            )
+            for chunk in reader:
+                original_row_count += len(chunk)
+                labels = chunk[
+                    [name for name in LABEL_COLUMNS if name in chunk.columns]
+                ].copy()
+                metadata_columns = [
+                    name for name in available_metadata.values()
+                    if name is not None and name in chunk.columns
+                ]
+                metadata = chunk[metadata_columns].copy()
+                source_rows = np.arange(
+                    original_row_count - len(chunk) + 1,
+                    original_row_count + 1,
+                    dtype=np.int64,
+                )
+                process_batch(
+                    chunk,
+                    metadata,
+                    labels,
+                    source_rows,
+                )
+        except pd.errors.EmptyDataError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail="The uploaded CSV file is empty.",
+            ) from exc
+        except pd.errors.ParserError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Could not parse CSV: {exc}",
+            ) from exc
+        engineering_total = original_row_count
+
+    if total_predictions == 0:
+        raise HTTPException(
+            status_code=422,
+            detail="The uploaded CSV contains no valid data rows to predict.",
+        )
+
+    warnings = []
+    if rejected_records:
+        warnings.append(
+            f"{rejected_records:,} raw record(s) were rejected because their "
+            "timestamp was invalid or missing."
+        )
+    if invalid_records:
+        warnings.append(
+            f"{invalid_records:,} record(s) contain missing or invalid values; "
+            "the trained model imputers were used where applicable."
+        )
+    if invalid_feature_records:
+        warnings.append(
+            f"{invalid_feature_records:,} engineered record(s) contain one or "
+            "more missing model feature values; the trained imputers handled them."
+        )
+
+    result = {
+        "status": "success",
+        "filename": filename,
+        "format": display_format,
+        "total_rows": total_predictions,
+        "original_row_count": original_row_count,
+        "engineered_records": engineered_records,
+        "feature_ready_records": feature_ready_records,
+        "rejected_records": rejected_records,
+        "invalid_records": invalid_records,
+        "invalid_feature_records": invalid_feature_records,
+        "rejection_reasons": dict(rejection_reasons),
+        "invalid_reasons": dict(invalid_reasons),
+        "invalid_feature_reasons": dict(invalid_feature_reasons),
+        "warnings": warnings,
+        "actual_class_distribution": _csv_label_distribution(class_distribution),
+        "actual_attack_type_distribution": _csv_label_distribution(
+            attack_type_distribution
+        ),
+        "processed_in_batches": True,
+        "batch_size": BATCH_SIZE,
+        "attack_count": attack_count,
+        "normal_count": normal_count,
+        "attack_percentage": round(attack_count / total_predictions * 100, 2),
+        "normal_percentage": round(normal_count / total_predictions * 100, 2),
+        "attack_family_distribution": dict(family_counts),
+        "sample_predictions": sample_predictions,
+        "threshold": THRESHOLD,
+        "model": "CyberShield CIDDS-001",
+        "processing_seconds": round(time.perf_counter() - started_at, 3),
+    }
+    publish(
+        status="completed",
+        phase="completed",
+        detected_format=display_format,
+        original_row_count=original_row_count,
+        feature_engineering_progress={
+            "processed": feature_ready_records,
+            "total": engineering_total,
+            "engineered_records": engineered_records,
+            "feature_ready_records": feature_ready_records,
+            "rejected_records": rejected_records,
+            "invalid_records": invalid_records,
+            "invalid_feature_records": invalid_feature_records,
+            "rejection_reasons": dict(rejection_reasons),
+            "invalid_reasons": dict(invalid_reasons),
+            "invalid_feature_reasons": dict(invalid_feature_reasons),
+        },
+        prediction_progress={
+            "processed": total_predictions,
+            "total": engineering_total,
+            "attack_count": attack_count,
+            "normal_count": normal_count,
+        },
+        result=result,
+    )
+    return result, detections
+
+
+def _run_and_publish_csv(csv_path, filename, model_bundle, progress=None):
+    global historical_detections
+    with csv_prediction_lock:
+        result, detections = _run_csv_analysis(
+            csv_path,
+            filename,
+            model_bundle,
+            progress,
+        )
+        historical_detections = detections
+    return result
+
+
+async def _save_csv_upload(file, destination):
+    await file.seek(0)
+    with open(destination, "wb") as output:
+        while True:
+            data = await file.read(1024 * 1024)
+            if not data:
+                break
+            output.write(data)
+
+
+def _csv_job_snapshot(job_id):
+    with csv_jobs_lock:
+        job = csv_jobs.get(job_id)
+        return copy.deepcopy(job) if job is not None else None
+
+
+async def _execute_csv_job(job_id, csv_path, filename, directory, model_bundle):
+    _csv_job_progress(job_id, {
+        "status": "running",
+        "phase": "starting",
+    })
+    try:
+        result = await asyncio.to_thread(
+            _run_and_publish_csv,
+            csv_path,
+            filename,
+            model_bundle,
+            lambda values: _csv_job_progress(job_id, values),
+        )
+        _csv_job_progress(job_id, {
+            "status": "completed",
+            "phase": "completed",
+            "result": result,
+        })
+    except HTTPException as exc:
+        _csv_job_progress(job_id, {
+            "status": "failed",
+            "phase": "failed",
+            "error": exc.detail,
+        })
+    except Exception as exc:
+        _csv_job_progress(job_id, {
+            "status": "failed",
+            "phase": "failed",
+            "error": f"CSV prediction failed: {exc}",
+        })
+    finally:
+        try:
+            shutil.rmtree(directory)
+        except OSError as exc:
+            with csv_jobs_lock:
+                job = csv_jobs.get(job_id)
+                if job is not None:
+                    warning = f"Temporary CSV files could not be removed: {exc}"
+                    job.setdefault("warnings", []).append(warning)
+                    if job.get("result") is not None:
+                        job["result"]["warnings"].append(warning)
+
+
+@app.post("/api/predict/csv")
+async def predict_csv(file: UploadFile = File(...)):
+    model_bundle = get_bundle()
+    if "binary" not in model_bundle:
+        raise HTTPException(
+            status_code=503,
+            detail="Binary classifier is missing from the model.",
+        )
+    if not file.filename or not file.filename.lower().endswith(".csv"):
+        raise HTTPException(status_code=400, detail="Please upload a CSV file.")
+
+    directory = Path(tempfile.mkdtemp(prefix="csv-", dir=CSV_JOB_ROOT))
+    csv_path = directory / "upload.csv"
+    try:
+        await _save_csv_upload(file, csv_path)
+        return await asyncio.to_thread(
+            _run_and_publish_csv,
+            csv_path,
+            file.filename,
+            model_bundle,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"CSV prediction failed: {exc}",
+        ) from exc
+    finally:
+        await file.close()
+        shutil.rmtree(directory)
+
+
+@app.post("/api/predict/csv/jobs", status_code=202)
+async def start_csv_prediction_job(file: UploadFile = File(...)):
+    model_bundle = get_bundle()
+    if "binary" not in model_bundle:
+        raise HTTPException(
+            status_code=503,
+            detail="Binary classifier is missing from the model.",
+        )
+    if not file.filename or not file.filename.lower().endswith(".csv"):
+        raise HTTPException(status_code=400, detail="Please upload a CSV file.")
+
+    job_id = uuid.uuid4().hex
+    directory = Path(tempfile.mkdtemp(
+        prefix=f"{job_id}-",
+        dir=CSV_JOB_ROOT,
+    ))
+    csv_path = directory / "upload.csv"
+    try:
+        await _save_csv_upload(file, csv_path)
+    except Exception as upload_error:
+        try:
+            shutil.rmtree(directory)
+        except OSError as cleanup_error:
+            raise cleanup_error from upload_error
+        raise
+    finally:
+        await file.close()
+
+    job = {
+        "job_id": job_id,
+        "status": "queued",
+        "phase": "queued",
+        "detected_format": None,
+        "original_row_count": 0,
+        "feature_engineering_progress": {
+            "processed": 0,
+            "total": None,
+            "engineered_records": 0,
+            "feature_ready_records": 0,
+            "rejected_records": 0,
+            "invalid_records": 0,
+            "invalid_feature_records": 0,
+            "rejection_reasons": {},
+            "invalid_reasons": {},
+            "invalid_feature_reasons": {},
+        },
+        "prediction_progress": {
+            "processed": 0,
+            "total": None,
+            "attack_count": 0,
+            "normal_count": 0,
+        },
+        "result": None,
+        "error": None,
+    }
+    with csv_jobs_lock:
+        csv_jobs[job_id] = job
+
+    task = asyncio.create_task(
+        _execute_csv_job(
+            job_id,
+            csv_path,
+            file.filename,
+            directory,
+            model_bundle,
+        )
+    )
+    csv_job_tasks.add(task)
+    task.add_done_callback(csv_job_tasks.discard)
+    return {"job_id": job_id, "status": "queued"}
+
+
+@app.get("/api/predict/csv/jobs/{job_id}")
+def get_csv_prediction_job(job_id: str):
+    job = _csv_job_snapshot(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="CSV prediction job not found.")
+    return job
+
+# ============================================================
+# LIVE CAPTURE API
+# ============================================================
+
+def _live_json_value(value):
+    """Convert pandas/numpy values into JSON-safe values."""
+
+    if pd.isna(value):
+        return None
+
+    if hasattr(value, "item"):
+        value = value.item()
+
+    if isinstance(value, pd.Timestamp):
+        return value.isoformat()
+
+    return value
+
+
+@app.post("/api/live/start")
+def start_live_capture(interface: int = 4):
+    global live_pipeline
+
+    if live_pipeline is not None:
+        current_status = live_pipeline.status()
+
+        if current_status["running"]:
+            raise HTTPException(
+                status_code=409,
+                detail="Live capture is already running."
+            )
+
+    # Load the existing trained model.
+    model_bundle = get_bundle()
+
+    try:
+        live_pipeline = LivePipeline(
+            predictor=lambda df: predict_dataframe(
+                df,
+                model_bundle
+            ),
+            anomaly_scorer=lambda df: get_isolation_detector().score_dataframe(df),
+            interface=interface
+        )
+
+        started = live_pipeline.start()
+
+        if not started:
+            raise HTTPException(
+                status_code=409,
+                detail="Could not start live capture."
+            )
+
+        return {
+            "success": True,
+            "message": "CyberShield live capture started.",
+            "interface": interface,
+            "model": "final_models.joblib"
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as exc:
+        live_pipeline = None
+
+        raise HTTPException(
+            status_code=500,
+            detail=f"Live capture startup failed: {str(exc)}"
+        )
+
+
+@app.post("/api/live/stop")
+def stop_live_capture():
+    global live_pipeline
+
+    if live_pipeline is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Live capture has not been initialized."
+        )
+
+    live_pipeline.stop()
+
+    return {
+        "success": True,
+        "message": "Live capture stopped.",
+        "status": live_pipeline.status()
+    }
+
+
+@app.get("/api/live/status")
+def live_capture_status():
+    if live_pipeline is None:
+        return {
+            "initialized": False,
+            "running": False,
+            "message": "Live capture has not been started."
+        }
+
+    return {
+        "initialized": True,
+        **live_pipeline.status()
+    }
+
+
+@app.get("/api/live/predictions")
+def get_live_predictions(limit: int = 100):
+    if live_pipeline is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Start live capture first."
+        )
+
+    if limit < 1 or limit > 1000:
+        raise HTTPException(
+            status_code=400,
+            detail="Limit must be between 1 and 1000."
+        )
+
+    batches = live_pipeline.get_predictions(
+        max_batches=limit
+    )
+
+    output = []
+
+    for batch in batches:
+        predictions = batch["predictions"]
+        flows = batch["flows"]
+        anomalies = batch.get("anomalies")
+
+        for index, prediction in enumerate(predictions):
+            flow = flows.iloc[index]
+
+            output.append({
+                "timestamp": _live_json_value(
+                    flow["Date first seen"]
+                ),
+                "source_ip": _live_json_value(
+                    flow["Src IP Addr"]
+                ),
+                "destination_ip": _live_json_value(
+                    flow["Dst IP Addr"]
+                ),
+                "source_port": _live_json_value(
+                    flow["Src Pt"]
+                ),
+                "destination_port": _live_json_value(
+                    flow["Dst Pt"]
+                ),
+                "protocol": _live_json_value(
+                    flow["Proto"]
+                ),
+                "duration": _live_json_value(
+                    flow["Duration"]
+                ),
+                "packets": _live_json_value(
+                    flow["Packets"]
+                ),
+                "bytes": _live_json_value(
+                    flow["Bytes"]
+                ),
+                "classification": prediction["classification"],
+                "attack_probability": prediction["attack_probability"],
+                "confidence": prediction["confidence"],
+                "attack_family": prediction["attack_family"],
+                "family_confidence": prediction["family_confidence"],
+                "multiclass_prediction": prediction["multiclass_prediction"],
+                "multiclass_confidence": prediction["multiclass_confidence"],
+                "model_disagreement": prediction["model_disagreement"],
+            **(anomalies[index] if anomalies is not None and index < len(anomalies) else {})
+            })
+
+    return {
+        "count": len(output),
+        "predictions": output
+    }
+
+
+@app.get("/api/detections")
+def get_detections(limit: int = 20000):
+    if limit < 1 or limit > 20000:
+        raise HTTPException(
+            status_code=400,
+            detail="Limit must be between 1 and 20000.",
+        )
+
+    live_output = []
+    if live_pipeline is not None:
+        batches = live_pipeline.get_predictions(max_batches=limit)
+
+        for batch in batches:
+            predictions = batch["predictions"]
+            flows = batch["flows"]
+            anomalies = batch.get("anomalies")
+
+            for index, prediction in enumerate(predictions):
+                flow = flows.iloc[index]
+                live_output.append({
+                    "id": f"live-{len(live_output)}-{_live_json_value(flow['Date first seen'])}",
+                    "timestamp": _live_json_value(flow["Date first seen"]),
+                    "source": "Live Capture",
+                    "source_ip": _live_json_value(flow["Src IP Addr"]),
+                    "destination_ip": _live_json_value(flow["Dst IP Addr"]),
+                    "source_port": _live_json_value(flow["Src Pt"]),
+                    "destination_port": _live_json_value(flow["Dst Pt"]),
+                    "protocol": _live_json_value(flow["Proto"]),
+                    "classification": prediction["classification"],
+                    "attack_family": prediction["attack_family"],
+                    "confidence": prediction["confidence"],
+                    "attack_probability": prediction["attack_probability"],
+                    "family_confidence": prediction["family_confidence"],
+                    **(anomalies[index] if anomalies is not None and index < len(anomalies) else {})
+                })
+
+    historical_output = list(historical_detections)
+    combined = live_output + historical_output
+
+    combined.sort(key=lambda item: str(item.get("timestamp") or ""), reverse=True)
+
+    return {
+        "count": len(combined),
+        "live_count": len(live_output),
+        "historical_count": len(historical_output),
+        "detections": combined[:limit],
+    }
+
+
+@app.get("/api/anomalies")
+def get_anomalies(limit: int = 20000):
+    if limit < 1 or limit > 20000:
+        raise HTTPException(status_code=400, detail="Limit must be between 1 and 20000.")
+
+    live_output = []
+    if live_pipeline is not None:
+        batches = live_pipeline.get_predictions(max_batches=limit)
+
+        for batch in batches:
+            predictions = batch["predictions"]
+            flows = batch["flows"]
+            anomalies = batch.get("anomalies")
+
+            for index, prediction in enumerate(predictions):
+                flow = flows.iloc[index]
+                anomaly = anomalies[index] if anomalies is not None and index < len(anomalies) else {}
+                live_output.append({
+                    "id": f"anomaly-live-{len(live_output)}-{_live_json_value(flow['Date first seen'])}",
+                    "timestamp": _live_json_value(flow["Date first seen"]),
+                    "source": "Live Capture",
+                    "source_ip": _live_json_value(flow["Src IP Addr"]),
+                    "destination_ip": _live_json_value(flow["Dst IP Addr"]),
+                    "source_port": _live_json_value(flow["Src Pt"]),
+                    "destination_port": _live_json_value(flow["Dst Pt"]),
+                    "protocol": _live_json_value(flow["Proto"]),
+                    "classification": prediction["classification"],
+                    "attack_family": prediction["attack_family"],
+                    "confidence": prediction["confidence"],
+                    **anomaly,
+                })
+
+    historical_output = [
+        dict(item)
+        for item in historical_detections
+        if "anomaly_status" in item
+    ]
+    if not historical_output:
+        historical_output = get_historical_anomaly_records(limit)
+
+    combined = live_output + historical_output
+    combined.sort(key=lambda item: str(item.get("timestamp") or ""), reverse=True)
+
+    return {
+        "algorithm": "IsolationForest",
+        "training_data": "Normal rows from backend/data/cidds_internal_sample.csv",
+        "training_rows": 14115,
+        "contamination": 0.05,
+        "score_type": "negative Isolation Forest decision function; higher means more anomalous",
+        "severity_method": "Training score percentiles: Elevated >= P50, Medium >= P90, High >= P95",
+        "count": len(combined),
+        "live_count": len(live_output),
+        "historical_count": len(historical_output),
+        "anomalous_count": sum(item.get("anomaly_status") == "Anomalous" for item in combined),
+        "normal_count": sum(item.get("anomaly_status") == "Normal" for item in combined),
+        "anomalies": combined[:limit],
+    }
+
+
+REPORT_TYPES = {
+    "Security Overview Report",
+    "Attack Detection Report",
+    "Attack Family Analysis Report",
+    "Anomaly Detection Report",
+    "Network Monitoring Report",
+    "Model Performance Report",
+    "AI Explainability Report",
+}
+
+
+def _parse_report_time(value):
+    if not value:
+        return None
+    parsed = pd.to_datetime(value, utc=True, errors="coerce")
+    return None if pd.isna(parsed) else parsed
+
+
+def _filter_report_records(records, config):
+    source = config.source
+    attack_family = config.attack_family
+    anomaly_status = config.anomaly_status
+    start = _parse_report_time(config.start_time)
+    end = _parse_report_time(config.end_time)
+
+    filtered = []
+    for item in records:
+        if source != "All" and item.get("source") != source:
+            continue
+        if attack_family != "All" and item.get("attack_family") != attack_family:
+            continue
+        if anomaly_status != "All" and item.get("anomaly_status") != anomaly_status:
+            continue
+
+        timestamp = item.get("timestamp")
+        if start or end:
+            if not timestamp:
+                continue
+            parsed = pd.to_datetime(timestamp, utc=True, errors="coerce")
+            if pd.isna(parsed):
+                continue
+            if start and parsed < start:
+                continue
+            if end and parsed > end:
+                continue
+
+        filtered.append(item)
+
+    return filtered
+
+
+def _count_values(records, field):
+    counts = Counter()
+    for item in records:
+        value = item.get(field)
+        if value:
+            counts[str(value)] += 1
+    return dict(counts)
+
+
+def _collect_report_data(config):
+    if config.report_type not in REPORT_TYPES:
+        raise HTTPException(status_code=400, detail="Unsupported report type.")
+
+    payload = {
+        "report_type": config.report_type,
+        "source": config.source,
+        "start_time": config.start_time,
+        "end_time": config.end_time,
+        "attack_family": config.attack_family,
+        "anomaly_status": config.anomaly_status,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "records": [],
+        "statistics": {},
+    }
+
+    if config.report_type in {
+        "Security Overview Report",
+        "Attack Detection Report",
+        "Attack Family Analysis Report",
+        "Network Monitoring Report",
+    }:
+        detection_payload = get_detections(limit=20000)
+        records = _filter_report_records(detection_payload["detections"], config)
+
+        if config.report_type == "Attack Detection Report":
+            records = [item for item in records if item.get("classification") == "Attack"]
+        if config.report_type == "Attack Family Analysis Report":
+            records = [item for item in records if item.get("classification") == "Attack" and item.get("attack_family")]
+
+        attacks = [item for item in records if item.get("classification") == "Attack"]
+        normals = [item for item in records if item.get("classification") == "Normal"]
+        payload["records"] = records
+        payload["statistics"] = {
+            "total_records": len(records),
+            "attacks": len(attacks),
+            "normal": len(normals),
+            "attack_percentage": round(len(attacks) / len(records) * 100, 2) if records else 0.0,
+            "attack_families": _count_values(attacks, "attack_family"),
+        }
+
+        if config.report_type == "Network Monitoring Report":
+            status = live_capture_status()
+            payload["live_status"] = status
+
+    elif config.report_type == "Anomaly Detection Report":
+        anomaly_payload = get_anomalies(limit=20000)
+        records = _filter_report_records(anomaly_payload["anomalies"], config)
+        anomalous = [item for item in records if item.get("anomaly_status") == "Anomalous"]
+        normal = [item for item in records if item.get("anomaly_status") == "Normal"]
+        payload["records"] = records
+        payload["statistics"] = {
+            "total_records": len(records),
+            "anomalous": len(anomalous),
+            "normal": len(normal),
+            "anomaly_percentage": round(len(anomalous) / len(records) * 100, 2) if records else 0.0,
+            "algorithm": anomaly_payload["algorithm"],
+            "contamination": anomaly_payload["contamination"],
+            "training_rows": anomaly_payload["training_rows"],
+        }
+
+    elif config.report_type == "Model Performance Report":
+        payload["model_performance"] = get_model_performance()
+
+    elif config.report_type == "AI Explainability Report":
+        payload["explainability"] = get_cached_explainability(get_bundle(), MODEL_PATH, BASE / "data")
+
+    return payload
+
+
+@app.post("/api/reports/preview")
+def preview_report(config: ReportConfig):
+    return _collect_report_data(config)
+
+
+REPORT_HISTORY_LIMIT = 100
+
+
+def _csv_bytes(payload):
+    report_type = payload["report_type"]
+    output = io.StringIO(newline="")
+
+    if report_type == "Model Performance Report":
+        performance = payload["model_performance"]
+        rows = [{"metric_group": "binary", "metric": key, "value": value} for key, value in performance["binary"].items() if isinstance(value, (int, float))]
+        for family in performance["multiclass"]["per_class"]:
+            rows.append({"metric_group": "multiclass_per_class", "metric": family["class_name"], "value": family["f1_score"]})
+            rows.append({"metric_group": "multiclass_per_class_precision", "metric": family["class_name"], "value": family["precision"]})
+            rows.append({"metric_group": "multiclass_per_class_recall", "metric": family["class_name"], "value": family["recall"]})
+        fieldnames = ["metric_group", "metric", "value"]
+    elif report_type == "AI Explainability Report":
+        explanation = payload["explainability"]
+        rows = explanation["features"]
+        fieldnames = ["rank", "feature", "importance_mean", "importance_std"]
+    elif report_type == "Network Monitoring Report":
+        status = payload.get("live_status") or {}
+        rows = [{"running": status.get("running", False), "initialized": status.get("initialized", False), "status_error": status.get("error"), **status.get("capture", {}), **status.get("pipeline", {})}]
+        fieldnames = sorted({key for row in rows for key in row.keys()})
+    else:
+        rows = payload["records"]
+        fieldnames = sorted({key for row in rows for key in row.keys()}) if rows else ["timestamp", "source", "source_ip", "destination_ip", "classification", "attack_family", "confidence"]
+
+    if not rows:
+        raise HTTPException(status_code=422, detail="This report has no underlying records to export.")
+
+    writer = csv.DictWriter(output, fieldnames=fieldnames, extrasaction="ignore")
+    writer.writeheader()
+    writer.writerows(rows)
+    return output.getvalue().encode("utf-8-sig")
+
+
+def _pdf_bytes(payload):
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    margin = 42
+    y = 52
+
+    def ensure_space(height=22):
+        nonlocal y, page
+        if y + height > 790:
+            page = doc.new_page(width=595, height=842)
+            y = 52
+
+    def heading(text, size=16):
+        nonlocal y
+        ensure_space(size + 12)
+        page.insert_text((margin, y), text, fontsize=size, color=(0.08, 0.18, 0.29))
+        y += size + 12
+
+    def paragraph(text, size=9):
+        nonlocal y
+        for line in str(text).splitlines() or [""]:
+            ensure_space(15)
+            page.insert_text((margin, y), line[:105], fontsize=size, color=(0.12, 0.16, 0.20))
+            y += 13
+
+    heading("CyberShield SOC")
+    heading(payload["report_type"], 14)
+    paragraph(f"Generated: {payload['generated_at']}")
+    paragraph(f"Data source: {payload['source']} · Attack family: {payload['attack_family']} · Anomaly status: {payload['anomaly_status']}")
+    if payload["start_time"] or payload["end_time"]:
+        paragraph(f"Date/time range: {payload['start_time'] or 'Any'} to {payload['end_time'] or 'Any'}")
+
+    heading("Executive Summary", 12)
+    stats = payload.get("statistics", {})
+    if stats:
+        paragraph(f"Total records: {stats.get('total_records', 0)}")
+        if "attacks" in stats:
+            paragraph(f"Attacks: {stats.get('attacks', 0)} · Normal: {stats.get('normal', 0)} · Attack percentage: {stats.get('attack_percentage', 0)}%")
+        if "anomalous" in stats:
+            paragraph(f"Anomalous: {stats.get('anomalous', 0)} · Normal: {stats.get('normal', 0)} · Anomaly percentage: {stats.get('anomaly_percentage', 0)}%")
+    elif payload["report_type"] == "Model Performance Report":
+        performance = payload["model_performance"]
+        paragraph(f"Binary accuracy: {performance['binary']['accuracy']:.4f}")
+        paragraph(f"Binary F1: {performance['binary']['f1_score']:.4f}")
+        paragraph(f"Multiclass accuracy: {performance['multiclass']['accuracy']:.4f}")
+        paragraph(f"Multiclass macro F1: {performance['multiclass']['macro_f1']:.4f}")
+    elif payload["report_type"] == "AI Explainability Report":
+        explanation = payload["explainability"]
+        paragraph(f"Experiment: {explanation.get('experiment', 'Unavailable')}")
+        paragraph(f"Feature count: {len(explanation.get('features', []))}")
+
+    heading("Relevant Statistics", 12)
+
+    chart_items = []
+    if stats.get("attack_families"):
+        chart_items = sorted(stats["attack_families"].items(), key=lambda item: item[1], reverse=True)[:8]
+    elif stats.get("anomalous") is not None:
+        chart_items = [("Normal", stats.get("normal", 0)), ("Anomalous", stats.get("anomalous", 0))]
+    elif payload["report_type"] == "Model Performance Report":
+        chart_items = [(item["class_name"], round(item["f1_score"] * 100, 2)) for item in payload["model_performance"]["multiclass"]["per_class"]]
+
+    if chart_items:
+        heading("Chart", 11)
+        ensure_space(110)
+        chart_x = margin
+        chart_y = y
+        chart_width = 510
+        chart_height = 88
+        page.draw_line(pymupdf.Point(chart_x, chart_y + chart_height), pymupdf.Point(chart_x + chart_width, chart_y + chart_height), color=(0.35, 0.42, 0.48), width=1)
+        max_value = max([float(value) for _, value in chart_items] or [1])
+        slot = chart_width / max(len(chart_items), 1)
+        for index, (label, value) in enumerate(chart_items):
+            bar_height = chart_height * float(value) / max(max_value, 1)
+            x = chart_x + index * slot + slot * 0.22
+            page.draw_rect(pymupdf.Rect(x, chart_y + chart_height - bar_height, x + slot * 0.56, chart_y + chart_height), color=(0.10, 0.55, 0.85), fill=(0.10, 0.55, 0.85))
+            page.insert_text((x, chart_y + chart_height + 12), str(label)[:12], fontsize=7, color=(0.12, 0.16, 0.20))
+        y = chart_y + chart_height + 25
+
+    if stats.get("attack_families"):
+        for family, count in sorted(stats["attack_families"].items(), key=lambda item: item[1], reverse=True)[:12]:
+            paragraph(f"Attack family {family}: {count}")
+
+    heading("Detection Records", 12)
+    records = payload.get("records", [])
+    if records:
+        for index, item in enumerate(records[:50], 1):
+            ensure_space(55)
+            lines = [
+                f"{index}. {item.get('timestamp') or 'No timestamp'} | {item.get('source') or 'Unknown source'}",
+                f"Source IP: {item.get('source_ip') or '—'} | Destination IP: {item.get('destination_ip') or '—'}",
+                f"Classification: {item.get('classification') or '—'} | Family: {item.get('attack_family') or '—'} | Confidence: {item.get('confidence') if item.get('confidence') is not None else '—'}",
+            ]
+            if item.get("anomaly_status"):
+                lines.append(f"Anomaly: {item.get('anomaly_status')} | Severity: {item.get('anomaly_severity') or '—'} | Score: {item.get('anomaly_score_normalized') if item.get('anomaly_score_normalized') is not None else '—'}")
+            for line in lines:
+                page.insert_text((margin, y), line[:105], fontsize=8, color=(0.12, 0.16, 0.20))
+                y += 11
+            y += 4
+    else:
+        paragraph("No underlying records matched the selected configuration.")
+
+    page_count = doc.page_count
+    for page_index in range(page_count):
+        page = doc[page_index]
+        page.insert_text((595 - 72, 812), f"Page {page_index + 1} of {page_count}", fontsize=8, color=(0.35, 0.40, 0.45))
+
+    return doc.tobytes()
+
+
+@app.post("/api/reports/export")
+def export_report(config: ReportExportConfig):
+    payload = _collect_report_data(config)
+    safe_name = config.report_type.lower().replace(" ", "-")
+    generated = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+
+    if config.format.lower() == "csv":
+        content = _csv_bytes(payload)
+        filename = f"cybershield-{safe_name}-{generated}.csv"
+        report_history.insert(0, {
+            "name": filename,
+            "report_type": config.report_type,
+            "generation_date": payload["generated_at"],
+            "data_source": config.source,
+            "export_format": "CSV",
+        })
+        del report_history[REPORT_HISTORY_LIMIT:]
+        return StreamingResponse(io.BytesIO(content), media_type="text/csv", headers={"Content-Disposition": f"attachment; filename={filename}"})
+
+    if config.format.lower() == "pdf":
+        if not payload.get("records") and config.report_type not in {"Model Performance Report", "AI Explainability Report", "Network Monitoring Report"}:
+            raise HTTPException(status_code=422, detail="This report has no underlying records to export.")
+        content = _pdf_bytes(payload)
+        filename = f"cybershield-{safe_name}-{generated}.pdf"
+        report_history.insert(0, {
+            "name": filename,
+            "report_type": config.report_type,
+            "generation_date": payload["generated_at"],
+            "data_source": config.source,
+            "export_format": "PDF",
+        })
+        del report_history[REPORT_HISTORY_LIMIT:]
+        return StreamingResponse(io.BytesIO(content), media_type="application/pdf", headers={"Content-Disposition": f"attachment; filename={filename}"})
+
+    raise HTTPException(status_code=400, detail="Supported export formats are CSV and PDF.")
+
+
+@app.get("/api/reports/history")
+def report_history_endpoint():
+    return {"count": len(report_history), "reports": report_history}
+
+
+@app.get("/api/threat-map")
+def threat_map(
+    source: str = "All",
+    classification: str = "All",
+    attack_family: str = "All",
+    start_time: str | None = None,
+    end_time: str | None = None,
+):
+    if source not in {"All", "Live Capture", "Historical CSV"}:
+        raise HTTPException(status_code=400, detail="Invalid source filter.")
+    if classification not in {"All", "Attack", "Normal"}:
+        raise HTTPException(status_code=400, detail="Invalid classification filter.")
+
+    detection_payload = get_detections(limit=20000)
+    start = _parse_report_time(start_time)
+    end = _parse_report_time(end_time)
+
+    records = []
+    excluded_ip_count = 0
+    invalid_ip_count = 0
+
+    for item in detection_payload["detections"]:
+        if source != "All" and item.get("source") != source:
+            continue
+        if classification != "All" and item.get("classification") != classification:
+            continue
+        if attack_family != "All" and item.get("attack_family") != attack_family:
+            continue
+
+        if start or end:
+            timestamp = item.get("timestamp")
+            if not timestamp:
+                continue
+            parsed = pd.to_datetime(timestamp, utc=True, errors="coerce")
+            if pd.isna(parsed):
+                continue
+            if start and parsed < start:
+                continue
+            if end and parsed > end:
+                continue
+
+        records.append(item)
+
+    aggregate_locations = {}
+    geolocation_status = {}
+    public_ips = set()
+    excluded_ips = set()
+    failed_geolocation_count = 0
+
+    for item in records:
+        for role, field in (("source", "source_ip"), ("destination", "destination_ip")):
+            address = item.get(field)
+            if not address:
+                continue
+
+            classification_status = classify_ip(address)
+            if not classification_status["eligible"]:
+                if classification_status["reason"] == "invalid":
+                    invalid_ip_count += 1
+                else:
+                    excluded_ip_count += 1
+                excluded_ips.add(str(address))
+                continue
+
+            public_ips.add(str(address))
+
+    for address in sorted(public_ips)[:200]:
+        geolocation = geolocate_ip(address)
+        geolocation_status[address] = geolocation
+        if geolocation["status"] != "geolocated":
+            if geolocation["status"] in {"unknown", "unavailable"}:
+                failed_geolocation_count += 1
+            continue
+
+        latitude = geolocation["latitude"]
+        longitude = geolocation["longitude"]
+        key = (round(latitude, 5), round(longitude, 5))
+
+        location = aggregate_locations.setdefault(key, {
+            "latitude": latitude,
+            "longitude": longitude,
+            "city": geolocation.get("city"),
+            "region": geolocation.get("region"),
+            "country": geolocation.get("country"),
+            "country_code": geolocation.get("country_code"),
+            "source_ips": set(),
+            "destination_ips": set(),
+            "ip_addresses": set(),
+            "record_keys": set(),
+            "count": 0,
+            "attack_count": 0,
+            "normal_count": 0,
+            "attack_families": Counter(),
+            "records": [],
+        })
+
+        for item in records:
+            source_address = item.get("source_ip")
+            destination_address = item.get("destination_ip")
+            matched = source_address == address or destination_address == address
+            if not matched:
+                continue
+
+            record_key = (
+                item.get("timestamp"),
+                item.get("source"),
+                source_address,
+                destination_address,
+                item.get("classification"),
+                item.get("attack_family"),
+            )
+            if record_key in location["record_keys"]:
+                continue
+            location["record_keys"].add(record_key)
+
+            location["count"] += 1
+            location["ip_addresses"].add(address)
+            if source_address == address:
+                location["source_ips"].add(address)
+            if destination_address == address:
+                location["destination_ips"].add(address)
+            if item.get("classification") == "Attack":
+                location["attack_count"] += 1
+                if item.get("attack_family"):
+                    location["attack_families"][item["attack_family"]] += 1
+            else:
+                location["normal_count"] += 1
+            if len(location["records"]) < 10:
+                location["records"].append({
+                    "timestamp": item.get("timestamp"),
+                    "source": item.get("source"),
+                    "source_ip": source_address,
+                    "destination_ip": destination_address,
+                    "classification": item.get("classification"),
+                    "attack_family": item.get("attack_family"),
+                    "confidence": item.get("confidence"),
+                })
+
+    markers = []
+    for location in aggregate_locations.values():
+        markers.append({
+            "latitude": location["latitude"],
+            "longitude": location["longitude"],
+            "city": location["city"],
+            "region": location["region"],
+            "country": location["country"],
+            "country_code": location["country_code"],
+            "source_ip_count": len(location["source_ips"]),
+            "ip_addresses": sorted(location["ip_addresses"]),
+            "destination_ip_count": len(location["destination_ips"]),
+            "count": location["count"],
+            "attack_count": location["attack_count"],
+            "normal_count": location["normal_count"],
+            "attack_families": dict(location["attack_families"]),
+            "records": location["records"],
+        })
+
+    connections = []
+    for item in records:
+        source_address = item.get("source_ip")
+        destination_address = item.get("destination_ip")
+        source_location = geolocation_status.get(source_address)
+        destination_location = geolocation_status.get(destination_address)
+
+        if not source_location or not destination_location:
+            continue
+        if source_location.get("status") != "geolocated" or destination_location.get("status") != "geolocated":
+            continue
+
+        connections.append({
+            "source_ip": source_address,
+            "destination_ip": destination_address,
+            "source_latitude": source_location["latitude"],
+            "source_longitude": source_location["longitude"],
+            "destination_latitude": destination_location["latitude"],
+            "destination_longitude": destination_location["longitude"],
+            "classification": item.get("classification"),
+            "attack_family": item.get("attack_family"),
+            "timestamp": item.get("timestamp"),
+        })
+
+    return {
+        "provider": PROVIDER,
+        "provider_docs": PROVIDER_DOCS,
+        "accuracy_notice": "Coordinates represent IP registration/network-estimated location, not the exact attacker or device location.",
+        "cache_entries": geolocation_cache_size(),
+        "filtered_record_count": len(records),
+        "eligible_public_ip_count": len(public_ips),
+        "excluded_ip_count": excluded_ip_count,
+        "invalid_ip_count": invalid_ip_count,
+        "failed_geolocation_count": failed_geolocation_count,
+        "marker_count": len(markers),
+        "connection_count": len(connections),
+        "markers": markers,
+        "connections": connections[:2000],
+    }
